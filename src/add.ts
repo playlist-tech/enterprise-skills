@@ -26,7 +26,15 @@ import { searchMultiselect } from './prompts/search-multiselect.ts';
 import type { Diagnostic } from 'nostics';
 import { diagnostics, formatError, gitCloneDiagnostics } from './diagnostics.ts';
 import { cloneRepo, cleanupTempDir, getHeadCommit } from './git.ts';
-import { discoverSkills, getSkillDisplayName, filterSkills } from './skills.ts';
+import {
+  discoverSkills,
+  getSkillDisplayName,
+  filterSkills,
+  filterSkillsForAdd,
+  isSkillGlob,
+  matchSkillGlob,
+  shouldInstallInternalSkills,
+} from './skills.ts';
 import {
   installSkillForAgent,
   installBlobSkillForAgent,
@@ -46,7 +54,6 @@ import {
   agents,
   getUniversalAgents,
   getVisibleUniversalAgents,
-  getNonUniversalAgents,
   isUniversalAgent,
   readsCanonicalGlobally,
   getEveSubagents,
@@ -55,8 +62,10 @@ import {
   track,
   setVersion,
   fetchAuditData,
+  isEnabled as isTelemetryEnabled,
   type AuditResponse,
   type PartnerAudit,
+  type SkillAuditData,
 } from './telemetry.ts';
 import { detectAgent, getAgentType } from './detect-agent.ts';
 import {
@@ -244,6 +253,53 @@ function buildSecurityLines(
   lines.push(`${pc.dim('Details:')} ${pc.dim(`https://skills.sh/${source}`)}`);
 
   return lines;
+}
+
+// The risks the Security Risk Assessments table shows in red or yellow.
+const FLAGGED_RISKS = new Set(['medium', 'high', 'critical']);
+
+/** What the partner audits flag for one skill, e.g. `Snyk: high risk`. */
+function flaggedAudits(data: SkillAuditData | undefined): string[] {
+  const alerts = data?.socket?.alerts ?? 0;
+  return [
+    data?.ath && FLAGGED_RISKS.has(data.ath.risk) && `Gen: ${data.ath.risk} risk`,
+    alerts > 0 && `Socket: ${alerts} alert${alerts !== 1 ? 's' : ''}`,
+    data?.snyk && FLAGGED_RISKS.has(data.snyk.risk) && `Snyk: ${data.snyk.risk} risk`,
+  ].filter((finding): finding is string => typeof finding === 'string');
+}
+
+/**
+ * Warn about `skills` that the partner audits flag, for commands that do not
+ * show the Security Risk Assessments table. As for that table, audits are
+ * only requested for repos GitHub confirms are public, once per repo, and a
+ * failed request is skipped.
+ */
+export async function warnFlaggedAudits(
+  sources: Array<{ parsed: ParsedSource; skills: Skill[] }>
+): Promise<void> {
+  const byRepo = new Map<string, { parsed: ParsedSource; skills: Skill[] }>();
+  for (const { parsed, skills } of sources) {
+    const repo = parsed.type === 'github' ? getOwnerRepo(parsed) : null;
+    if (!repo || skills.length === 0) continue;
+    const group = byRepo.get(repo) ?? { parsed, skills: [] };
+    group.skills.push(...skills);
+    byRepo.set(repo, group);
+  }
+  // DISABLE_TELEMETRY turns audits off, so skip the GitHub lookups too.
+  if (byRepo.size === 0 || !isTelemetryEnabled()) return;
+  const warnings = await mapConcurrent([...byRepo], async ([repo, { parsed, skills }]) => {
+    if ((await lookupGitHubRepo(parsed))?.private !== false) return [];
+    const audits = await fetchAuditData(repo, skills.map(sourceSkillName));
+    return skills.flatMap((skill) => {
+      const flagged = flaggedAudits(audits?.[sourceSkillName(skill)]);
+      if (flagged.length === 0) return [];
+      const url = `https://skills.sh/${repo}/${sourceSkillName(skill)}`;
+      return [
+        diagnostics.SKILLS_AUDIT_FLAGGED({ skill: getSkillDisplayName(skill), flagged, url }),
+      ];
+    });
+  });
+  for (const warning of warnings.flat()) warn(warning);
 }
 
 /**
@@ -677,19 +733,53 @@ export function skipAgentsWithoutGlobalDir(
 }
 
 /**
+ * Asks whether to install globally (true) or into the project (false).
+ * Runs onCancel before exiting when the user cancels.
+ */
+async function promptForInstallScope(onCancel?: () => Promise<void>): Promise<boolean> {
+  const scope = await p.select({
+    message: 'Installation scope',
+    options: [
+      {
+        value: false,
+        label: 'Project',
+        hint: 'Install in current directory (committed with your project)',
+      },
+      {
+        value: true,
+        label: 'Global',
+        hint: 'Install in home directory (available across all projects)',
+      },
+    ],
+  });
+
+  if (p.isCancel(scope)) {
+    await onCancel?.();
+    exitInstallationCancelled();
+  }
+
+  return scope;
+}
+
+/**
  * Interactive agent selection using fuzzy search.
  * Shows universal agents as locked (always selected), and other agents as selectable.
+ * In global mode, universal agents that do not read ~/.agents/skills (e.g. Antigravity)
+ * need their own global directory, so they are offered as selectable agents instead.
  */
-async function selectAgentsInteractive(options: {
+export async function selectAgentsInteractive(options: {
   global?: boolean;
 }): Promise<AgentType[] | symbol> {
   // Filter out agents that don't support global installation when --global is used
   const supportsGlobalFilter = (a: AgentType) => !options.global || agents[a].globalSkillsDir;
+  const coveredByCanonical = (a: AgentType) =>
+    options.global ? readsCanonicalGlobally(a) : isUniversalAgent(a);
+  const isLocked = (a: AgentType) => supportsGlobalFilter(a) && coveredByCanonical(a);
 
-  const universalAgents = getUniversalAgents().filter(supportsGlobalFilter);
-  const visibleUniversalAgents = getVisibleUniversalAgents().filter(supportsGlobalFilter);
-  const otherAgents = getNonUniversalAgents().filter(
-    (agent) => agent !== 'eve' && supportsGlobalFilter(agent)
+  const universalAgents = getUniversalAgents().filter(isLocked);
+  const visibleUniversalAgents = getVisibleUniversalAgents().filter(isLocked);
+  const otherAgents = (Object.keys(agents) as AgentType[]).filter(
+    (agent) => agent !== 'eve' && supportsGlobalFilter(agent) && !coveredByCanonical(agent)
   );
 
   // Universal agents shown as locked section
@@ -702,14 +792,14 @@ async function selectAgentsInteractive(options: {
     hiddenCount: universalAgents.length - visibleUniversalAgents.length,
   };
 
-  // Other agents are selectable with their skillsDir as hint
+  // Other agents are selectable, with the directory they install into as hint
   const otherChoices = otherAgents.map((a) => ({
     value: a,
     label: agents[a].displayName,
     hint: options.global ? agents[a].globalSkillsDir! : agents[a].skillsDir,
   }));
 
-  // Get last selected agents (filter to only non-universal ones for initial selection)
+  // Get last selected agents (filter to only selectable ones for initial selection)
   let lastSelected: string[] | undefined;
   try {
     lastSelected = await getLastSelectedAgents();
@@ -718,9 +808,7 @@ async function selectAgentsInteractive(options: {
   }
 
   const initialSelected = lastSelected
-    ? (lastSelected.filter(
-        (a) => otherAgents.includes(a as AgentType) && !universalAgents.includes(a as AgentType)
-      ) as AgentType[])
+    ? (lastSelected.filter((a) => otherAgents.includes(a as AgentType)) as AgentType[])
     : [];
 
   const selected = await searchMultiselect({
@@ -766,6 +854,11 @@ export interface AddOptions {
   /** Install the one selected skill under this name instead of its own. */
   rename?: string;
   quiet?: boolean;
+}
+
+/** An explicitly named skill opts into internal discovery; bulk globs do not. */
+function includesNamedInternalSkills(selectors: string[] | undefined): boolean {
+  return !!selectors && !selectors.includes('*') && selectors.some((name) => !isSkillGlob(name));
 }
 
 /** One entry per skill in `add --json` output. */
@@ -1021,9 +1114,7 @@ async function handleWellKnownSkills(
   let skills: DiscoveredWellKnownSkill[] = [];
   try {
     skills = await wellKnownProvider.discoverSkills(url, {
-      includeInternal: Boolean(
-        options.skill && options.skill.length > 0 && !options.skill.includes('*')
-      ),
+      includeInternal: includesNamedInternalSkills(options.skill),
     });
   } catch (error) {
     if (diagnostics.SKILLS_WELLKNOWN_DIGEST_MISMATCH.is(error)) {
@@ -1081,13 +1172,17 @@ async function handleWellKnownSkills(
     selectedEntries = skills;
     logWellKnown(selectedEntries);
   } else if (options.skill && options.skill.length > 0) {
-    selectedEntries = skills.filter((s) =>
-      options.skill!.some(
-        (name) =>
-          s.installName.toLowerCase() === name.toLowerCase() ||
-          s.name.toLowerCase() === name.toLowerCase()
-      )
+    const selected = new Set(
+      options.skill.flatMap((selector) => {
+        const name = selector.toLowerCase();
+        const named = skills.filter(
+          (skill) => skill.installName.toLowerCase() === name || skill.name.toLowerCase() === name
+        );
+        if (named.length > 0 || !isSkillGlob(selector)) return named;
+        return matchSkillGlob(skills, selector, (skill) => [skill.installName, skill.name]);
+      })
     );
+    selectedEntries = skills.filter((skill) => selected.has(skill));
 
     if (selectedEntries.length === 0) {
       p.log.error(
@@ -1162,6 +1257,7 @@ async function handleWellKnownSkills(
 
   // Detect agents
   let targetAgents: AgentType[];
+  let scope = options.global;
   const validAgents = Object.keys(agents);
 
   if (options.agent?.includes('*')) {
@@ -1210,7 +1306,9 @@ async function handleWellKnownSkills(
         );
       }
     } else {
-      const selected = await selectAgentsInteractive({ global: options.global });
+      // Ask the scope first: a global prompt offers agents with their own global dir.
+      scope ??= await promptForInstallScope();
+      const selected = await selectAgentsInteractive({ global: scope });
 
       if (isCancelled(selected)) {
         exitInstallationCancelled();
@@ -1220,34 +1318,13 @@ async function handleWellKnownSkills(
     }
   }
 
-  let installGlobally = options.global ?? false;
-
   // Check if any selected agents support global installation
   const supportsGlobal = targetAgents.some((a) => agents[a].globalSkillsDir !== undefined);
 
-  if (options.global === undefined && !options.yes && supportsGlobal) {
-    const scope = await p.select({
-      message: 'Installation scope',
-      options: [
-        {
-          value: false,
-          label: 'Project',
-          hint: 'Install in current directory (committed with your project)',
-        },
-        {
-          value: true,
-          label: 'Global',
-          hint: 'Install in home directory (available across all projects)',
-        },
-      ],
-    });
-
-    if (p.isCancel(scope)) {
-      exitInstallationCancelled();
-    }
-
-    installGlobally = scope as boolean;
+  if (scope === undefined && !options.yes && supportsGlobal) {
+    scope = await promptForInstallScope();
   }
+  const installGlobally = scope ?? false;
 
   targetAgents = skipAgentsWithoutGlobalDir(targetAgents, {
     global: installGlobally,
@@ -1684,6 +1761,8 @@ async function resolveSkills(
     includeInternal: boolean;
     fullDepth?: boolean;
     requestedSkills?: string[];
+    /** `add` accepts glob selectors; internal and API callers keep exact matching. */
+    cliSkillPatterns?: boolean;
     includeDuplicateNames?: boolean;
   },
   spinner: Spinner
@@ -1699,7 +1778,10 @@ async function resolveSkills(
 
   const missingRequestedSkill = (found: Skill[]): boolean =>
     !!options.requestedSkills?.some(
-      (name) => name !== '*' && filterSkills(found, [name]).length === 0
+      (name) =>
+        name !== '*' &&
+        (options.cliSkillPatterns ? filterSkillsForAdd(found, [name]) : filterSkills(found, [name]))
+          .length === 0
     );
   const discover = async (rootDir: string): Promise<Skill[]> => {
     discoveredRoot = rootDir;
@@ -1741,7 +1823,10 @@ async function resolveSkills(
         spinner.start('Fetching skills…');
         blobResult = await tryBlobInstall(ownerRepo, {
           subpath: parsed.subpath,
-          skillFilter: parsed.skillFilter,
+          skillFilter:
+            options.cliSkillPatterns && parsed.skillFilter && isSkillGlob(parsed.skillFilter)
+              ? undefined
+              : parsed.skillFilter,
           ref: parsed.ref,
           getToken: getGitHubToken,
           includeInternal,
@@ -2738,15 +2823,9 @@ export async function runAdd(args: string[], options: AddOptions = {}): Promise<
       }
     }
 
-    // Include internal skills when a specific skill is explicitly requested
-    // (via --skill or @skill syntax). The '*' wildcard is a bulk request, not
-    // an explicit one, so internal skills stay hidden from it unless
-    // INSTALL_INTERNAL_SKILLS is set.
-    const includeInternal = !!(
-      options.skill &&
-      options.skill.length > 0 &&
-      !options.skill.includes('*')
-    );
+    // A name opts into internal discovery; glob selectors are bulk requests.
+    const includeInternal =
+      includesNamedInternalSkills(options.skill) || shouldInstallInternalSkills();
 
     if (parsed.type === 'local') {
       spinner.start('Validating local path…');
@@ -2761,7 +2840,12 @@ export async function runAdd(args: string[], options: AddOptions = {}): Promise<
 
     const resolved = await resolveSkills(
       parsed,
-      { includeInternal, fullDepth: options.fullDepth, requestedSkills: options.skill },
+      {
+        includeInternal,
+        fullDepth: options.fullDepth,
+        requestedSkills: options.skill,
+        cliSkillPatterns: true,
+      },
       spinner
     );
     // Notion is staged as a local dir; lock each skill to the page or pack it came from.
@@ -2856,12 +2940,12 @@ export async function runAdd(args: string[], options: AddOptions = {}): Promise<
       selectedSkills = skills;
       logChosen(selectedSkills);
     } else if (options.skill && options.skill.length > 0) {
-      selectedSkills = filterSkills(skills, options.skill);
+      selectedSkills = filterSkillsForAdd(skills, options.skill);
 
       // Requested names that matched nothing are reported as skipped entries.
       if (jsonMode) {
         for (const requested of options.skill) {
-          if (filterSkills(skills, [requested]).length === 0) {
+          if (filterSkillsForAdd(skills, [requested]).length === 0) {
             jsonResults.push({
               name: requested,
               status: 'skipped',
@@ -2958,6 +3042,7 @@ export async function runAdd(args: string[], options: AddOptions = {}): Promise<
     }
 
     let targetAgents: AgentType[];
+    let scope = options.global;
     const validAgents = Object.keys(agents);
 
     if (options.agent?.includes('*')) {
@@ -2988,7 +3073,8 @@ export async function runAdd(args: string[], options: AddOptions = {}): Promise<
           if (!options.yes) explicitlySelectedAgents.add('eve');
           p.log.info(`Installing to: ${pc.cyan(EVE_AGENT_LABEL)}`);
         } else {
-          const selected = await selectAgentsInteractive({ global: options.global });
+          scope ??= await promptForInstallScope(() => cleanup(tempDir));
+          const selected = await selectAgentsInteractive({ global: scope });
 
           if (isCancelled(selected)) {
             await cleanup(tempDir);
@@ -3038,7 +3124,9 @@ export async function runAdd(args: string[], options: AddOptions = {}): Promise<
           );
         }
       } else {
-        const selected = await selectAgentsInteractive({ global: options.global });
+        // Ask the scope first: a global prompt offers agents with their own global dir.
+        scope ??= await promptForInstallScope(() => cleanup(tempDir));
+        const selected = await selectAgentsInteractive({ global: scope });
 
         if (isCancelled(selected)) {
           await cleanup(tempDir);
@@ -3094,35 +3182,13 @@ export async function runAdd(args: string[], options: AddOptions = {}): Promise<
       }
     }
 
-    let installGlobally = options.global ?? false;
-
     // Check if any selected agents support global installation
     const supportsGlobal = targetAgents.some((a) => agents[a].globalSkillsDir !== undefined);
 
-    if (options.global === undefined && !options.yes && supportsGlobal) {
-      const scope = await p.select({
-        message: 'Installation scope',
-        options: [
-          {
-            value: false,
-            label: 'Project',
-            hint: 'Install in current directory (committed with your project)',
-          },
-          {
-            value: true,
-            label: 'Global',
-            hint: 'Install in home directory (available across all projects)',
-          },
-        ],
-      });
-
-      if (p.isCancel(scope)) {
-        await cleanup(tempDir);
-        exitInstallationCancelled();
-      }
-
-      installGlobally = scope as boolean;
+    if (scope === undefined && !options.yes && supportsGlobal) {
+      scope = await promptForInstallScope(() => cleanup(tempDir));
     }
+    const installGlobally = scope ?? false;
 
     targetAgents = skipAgentsWithoutGlobalDir(targetAgents, {
       global: installGlobally,
