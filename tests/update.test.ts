@@ -16,6 +16,7 @@ import * as remove from '../src/commands/remove.ts';
 import * as installer from '../src/agents/installer.ts';
 import * as p from '@clack/prompts';
 import { readFileSync } from 'fs';
+import { stripAnsi } from '../src/utils/test-utils.ts';
 import { join, resolve } from 'path';
 
 // Mock dependencies
@@ -506,7 +507,7 @@ describe('Update Cleanup Unit Tests', () => {
       );
     });
 
-    it('does not reinstall an ambiguous exact-path skill from a generic Git source', async () => {
+    it('updates a generic Git skill from its locked path when a same-name mirror exists', async () => {
       vi.mocked(localLock.readLocalLock).mockResolvedValue({
         version: 2,
         skills: {
@@ -539,7 +540,12 @@ describe('Update Cleanup Unit Tests', () => {
 
       expect(p.confirm).not.toHaveBeenCalled();
       expect(remove.removeCommand).not.toHaveBeenCalled();
-      expect(add.installToTargets).not.toHaveBeenCalled();
+      expect(add.installToTargets).toHaveBeenCalledTimes(1);
+      expect(add.installToTargets).toHaveBeenCalledWith(
+        expect.anything(),
+        [expect.objectContaining({ path: '/tmp/repo/skills/skill-a' })],
+        expect.anything()
+      );
     });
 
     it('does not reinstall project skills when source discovery fails', async () => {
@@ -1162,12 +1168,55 @@ describe('Update Cleanup Unit Tests', () => {
       expect(localLock.computeSkillFolderHash).toHaveBeenCalledWith(
         join('/tmp/repo', 'plugins/example/skills/skill-a')
       );
-      // The whole repo is fetched and the skill picked out by name, since an
-      // SSH URL cannot carry a subpath.
+      // An SSH URL cannot carry a subpath, so the whole repo is fetched and
+      // the locked folder applied after cloning.
       expect(fetchedParsed()).toEqual([
         expect.objectContaining({ skills: ['skill-a'], fullDepth: true }),
       ]);
-      expect(fetchedParsed()[0]!.parsed.subpath).toBeUndefined();
+      expect(fetchedParsed()[0]!.parsed.subpath).toBe('plugins/example/skills/skill-a');
+    });
+
+    it('updates a global generic Git skill from its locked path when a same-name mirror exists', async () => {
+      vi.mocked(skillLock.readSkillLock).mockResolvedValue({
+        version: 3,
+        skills: {
+          'skill-a': {
+            source: 'https://git.example.com/owner/repo.git',
+            sourceUrl: 'https://git.example.com/owner/repo.git',
+            skillPath: 'skills/skill-a/SKILL.md',
+            sourceType: 'git',
+            skillFolderHash: 'old-hash',
+            installedAt: '',
+            updatedAt: '',
+          },
+        },
+      });
+
+      vi.mocked(git.cloneRepo).mockResolvedValue('/tmp/repo');
+      vi.mocked(skills.discoverSkills).mockResolvedValue([
+        {
+          name: 'skill-a',
+          path: '/tmp/repo/skills/skill-a',
+          description: 'Locked location',
+          rawContent: '',
+        },
+        {
+          name: 'skill-a',
+          path: '/tmp/repo/.claude/skills/skill-a',
+          description: 'Mirror',
+          rawContent: '',
+        },
+      ]);
+      vi.mocked(localLock.computeSkillFolderHash).mockResolvedValue('new-hash');
+
+      await updateGlobalSkills({ yes: true });
+
+      expect(localLock.computeSkillFolderHash).toHaveBeenCalledWith(
+        join('/tmp/repo', 'skills/skill-a')
+      );
+      expect(fetchedParsed()).toHaveLength(1);
+      expect(fetchedParsed()[0]!.parsed.subpath).toBe('skills/skill-a');
+      expect(add.installFetched).toHaveBeenCalledTimes(1);
     });
 
     it('uses sourceUrl when updating global non-GitHub sources with host-stripped source', async () => {
@@ -1489,6 +1538,74 @@ describe('Update Cleanup Unit Tests', () => {
       );
     });
 
+    it('updates a global entry migrated without a folder hash', async () => {
+      vi.mocked(skillLock.readSkillLock).mockResolvedValue({
+        version: 3,
+        skills: {
+          'skill-a': {
+            source: 'owner/repo',
+            sourceUrl: 'https://github.com/owner/repo.git',
+            sourceType: 'github',
+            skillPath: 'skills/skill-a/SKILL.md',
+            skillFolderHash: '',
+            installedAt: '',
+            updatedAt: '',
+          },
+        },
+      });
+      vi.mocked(blob.fetchRepoTree).mockResolvedValue({
+        sha: 'rootsha',
+        branch: 'main',
+        tree: [{ path: 'skills/skill-a/SKILL.md', type: 'blob', sha: 'sha1' }],
+      });
+      vi.mocked(blob.getSkillFolderHashFromTree).mockReturnValue('new-hash');
+
+      const result = await updateGlobalSkills({ yes: true });
+
+      expect(result.successCount).toBe(1);
+      expect(skillLock.addSkillToLock).toHaveBeenCalledWith(
+        'skill-a',
+        expect.objectContaining({ skillFolderHash: 'new-hash' })
+      );
+    });
+
+    it('checks a migrated GitHub entry through the clone path', async () => {
+      const newHash = 'b'.repeat(40);
+      vi.mocked(skillLock.readSkillLock).mockResolvedValue({
+        version: 3,
+        skills: {
+          'skill-a': {
+            source: 'owner/repo',
+            sourceUrl: 'https://github.com/owner/repo',
+            sourceType: 'github',
+            skillPath: 'skills/skill-a/SKILL.md',
+            skillFolderHash: '',
+            installedAt: '',
+            updatedAt: '',
+          },
+        },
+      });
+      vi.mocked(blob.fetchRepoTree).mockResolvedValue(null);
+      vi.mocked(git.cloneRepo).mockResolvedValue('/tmp/repo');
+      vi.mocked(skills.discoverSkills).mockResolvedValue([
+        {
+          name: 'skill-a',
+          path: '/tmp/repo/skills/skill-a',
+          description: 'Locked location',
+          rawContent: '',
+        },
+      ]);
+      vi.mocked(git.getGitTreeHash).mockResolvedValue(newHash);
+
+      await updateGlobalSkills({ yes: true });
+
+      expect(git.getGitTreeHash).toHaveBeenCalledWith('/tmp/repo', 'skills/skill-a/SKILL.md');
+      expect(skillLock.addSkillToLock).toHaveBeenCalledWith(
+        'skill-a',
+        expect.objectContaining({ skillFolderHash: newHash })
+      );
+    });
+
     describe('skills that cannot be checked', () => {
       const checked: skillLock.SkillLockEntry = {
         source: 'owner/repo',
@@ -1520,7 +1637,8 @@ describe('Update Cleanup Unit Tests', () => {
         });
         const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
         await run();
-        const out = logSpy.mock.calls.flat().join('\n');
+        // Colors depend on the terminal (CI forces them), so compare plain text.
+        const out = stripAnsi(logSpy.mock.calls.flat().join('\n'));
         logSpy.mockRestore();
         return out;
       }
@@ -1542,7 +1660,7 @@ describe('Update Cleanup Unit Tests', () => {
         );
 
         expect(out).toContain('1 skill(s) cannot be checked automatically');
-        expect(out).toContain('skill-b');
+        expect(out).toContain('skill-b (No skill path recorded)');
         expect(out).not.toContain('All global skills are up to date');
       });
 
