@@ -32,6 +32,14 @@ export interface InstalledSkillInfo {
   readonly agents: readonly string[];
   readonly source?: string;
   readonly renamedFrom?: string;
+  readonly status: 'tracked' | 'modified' | 'untracked' | 'missing';
+  readonly targets: readonly InstalledSkillTarget[];
+  readonly lock?: {
+    readonly sourceType: SourceType;
+    readonly ref?: string;
+    readonly commit?: string;
+  };
+  readonly metadata?: Readonly<Record<string, unknown>>;
 }
 export interface InstalledSkillTarget {
   readonly skill: string;
@@ -102,6 +110,13 @@ export interface ResolveOptions extends BaseOptions {
   fullDepth?: boolean;
   includeInternal?: boolean;
 }
+export interface SearchOptions extends BaseOptions {
+  owner?: string;
+  limit?: number;
+}
+export interface SearchResult {
+  readonly skills: readonly SkillSearchHit[];
+}
 export interface SkillInfo {
   readonly name: string;
   readonly description: string;
@@ -113,6 +128,13 @@ export interface SkillInfo {
 export interface SkillsConfig extends InstallSettings {
   agents?: AgentsConfig;
   telemetry?: boolean;
+}
+export interface SkillSearchHit {
+  readonly name: string;
+  readonly source: string;
+  readonly match: 'exact' | 'partial';
+  readonly installs?: number;
+  readonly url?: string;
 }
 export interface SkillSource {
   readonly source: SourceInfo;
@@ -155,7 +177,7 @@ export type ProgressEvent = {
 };
 export type ProgressHandler = (_: ProgressEvent) => void;
 export type Scope = 'project' | 'global';
-export type SourceType = 'github' | 'gitlab' | 'git' | 'local' | 'well-known' | 'download';
+export type SourceType = 'github' | 'gitlab' | 'git' | 'local' | 'well-known' | 'download' | 'node_modules';
 export type WarningHandler = (_: Diagnostic<unknown>) => void;
 // #endregion
 
@@ -168,6 +190,7 @@ export declare function isDiagnostic(_: unknown, ..._: DiagnosticCode[]): error 
 export declare function listSkills(_?: ListOptions): Promise<ListResult>;
 export declare function removeSkills(_: readonly string[], _?: RemoveOptions): Promise<RemoveResult>;
 export declare function resolveSource(_: string, _?: ResolveOptions): Promise<SkillSource>;
+export declare function searchSkills(_: string, _?: SearchOptions): Promise<SearchResult>;
 // #endregion
 
 // #region Variables
@@ -696,6 +719,11 @@ export declare const diagnostics: Omit<import("nostics").Diagnostics<{
       available: string[];
     }) => string;
   };
+  readonly SKILLS_SEARCH_FAILED: {
+    readonly why: (p: {
+      detail: string;
+    }) => string;
+  };
   readonly SKILLS_SOURCE_FETCH_FAILED: {
     readonly why: (p: {
       source: string;
@@ -770,7 +798,7 @@ export declare const diagnostics: Omit<import("nostics").Diagnostics<{
     path: string;
   }, "SKILLS_SYMLINK_OUTSIDE_SKILL"> | Diagnostic$1<{
     path: string;
-  }, "SKILLS_SYMLINK_CYCLE"> | Diagnostic$1<undefined, "SKILLS_SKILL_MD_NOT_COPYABLE"> | Diagnostic$1<undefined, "SKILLS_PACKAGE_SKILLS_NOT_ARRAY"> | Diagnostic$1<undefined, "SKILLS_PACKAGE_SKILLS_INVALID_ENTRY"> | Diagnostic$1<undefined, "SKILLS_PACKAGE_SKILLS_NOT_GIT_SOURCE"> | Diagnostic$1<undefined, "SKILLS_PACKAGE_SKILLS_DUPLICATE_REF"> | Diagnostic$1<undefined, "SKILLS_PACKAGE_SKILLS_REF_NOT_ALLOWED"> | Diagnostic$1<undefined, "SKILLS_PACKAGE_SKILLS_UNRESOLVED_NPM"> | Diagnostic$1<undefined, "SKILLS_NOTION_CLI_MISSING"> | Diagnostic$1<undefined, "SKILLS_NOTION_API_FAILED"> | Diagnostic$1<undefined, "SKILLS_NOTION_API_TIMEOUT"> | Diagnostic$1<undefined, "SKILLS_NOTION_API_OUTPUT_TOO_LARGE"> | Diagnostic$1<undefined, "SKILLS_NOTION_CLI_START_FAILED"> | Diagnostic$1<undefined, "SKILLS_NOTION_RESPONSE_MISSING_FIELD"> | Diagnostic$1<undefined, "SKILLS_NOTION_RESPONSE_INVALID_FIELD"> | Diagnostic$1<undefined, "SKILLS_NOTION_INVALID_PACK"> | Diagnostic$1<undefined, "SKILLS_NOTION_INVALID_LIST_RESPONSE"> | Diagnostic$1<undefined, "SKILLS_NOTION_INVALID_DIRECTORY_RESPONSE"> | Diagnostic$1<undefined, "SKILLS_NOTION_INVALID_JSON"> | Diagnostic$1<undefined, "SKILLS_NOTION_INVALID_CURSOR"> | Diagnostic$1<undefined, "SKILLS_NOTION_NO_PACKS"> | Diagnostic$1<undefined, "SKILLS_NOTION_NO_MATCHING_PACKS"> | Diagnostic$1<undefined, "SKILLS_NOTION_PACK_CHANGED"> | Diagnostic$1<undefined, "SKILLS_NOTION_PACK_PREPARE_FAILED"> | Diagnostic$1<undefined, "SKILLS_NOTION_PACK_NO_SKILLS"> | Diagnostic$1<undefined, "SKILLS_USE_AGENT_UNSUPPORTED"> | Diagnostic$1<undefined, "SKILLS_USE_AGENT_COMMAND_NOT_FOUND"> | Diagnostic$1<undefined, "SKILLS_USE_AGENT_WILDCARD"> | Diagnostic$1<undefined, "SKILLS_USE_MULTIPLE_AGENTS"> | Diagnostic$1<undefined, "SKILLS_USE_NO_MATCHING_SKILL"> | Diagnostic$1<undefined, "SKILLS_SOURCE_FETCH_FAILED"> | Diagnostic$1<undefined, "SKILLS_SOURCE_DISPOSED"> | Diagnostic$1<undefined, "SKILLS_DUPLICATE_SKILL_NAME"> | Diagnostic$1<undefined, "SKILLS_SKILL_CONTAINS_SYMLINKS"> | Diagnostic$1<undefined, "SKILLS_AGENT_NOT_ALLOWED"> | Diagnostic$1<undefined, "SKILLS_NO_TARGET_AGENTS"> | Diagnostic$1<undefined, "SKILLS_GLOBAL_INSTALL_UNSUPPORTED"> | Diagnostic$1<undefined, "SKILLS_INSTALL_FAILED"> | Diagnostic$1<undefined, "SKILLS_REMOVE_FAILED"> | Diagnostic$1<undefined, "SKILLS_LOCK_WRITE_FAILED"> | Diagnostic$1<undefined, "SKILLS_PROVIDER_ALREADY_REGISTERED">;
+  }, "SKILLS_SYMLINK_CYCLE"> | Diagnostic$1<undefined, "SKILLS_SKILL_MD_NOT_COPYABLE"> | Diagnostic$1<undefined, "SKILLS_PACKAGE_SKILLS_NOT_ARRAY"> | Diagnostic$1<undefined, "SKILLS_PACKAGE_SKILLS_INVALID_ENTRY"> | Diagnostic$1<undefined, "SKILLS_PACKAGE_SKILLS_NOT_GIT_SOURCE"> | Diagnostic$1<undefined, "SKILLS_PACKAGE_SKILLS_DUPLICATE_REF"> | Diagnostic$1<undefined, "SKILLS_PACKAGE_SKILLS_REF_NOT_ALLOWED"> | Diagnostic$1<undefined, "SKILLS_PACKAGE_SKILLS_UNRESOLVED_NPM"> | Diagnostic$1<undefined, "SKILLS_NOTION_CLI_MISSING"> | Diagnostic$1<undefined, "SKILLS_NOTION_API_FAILED"> | Diagnostic$1<undefined, "SKILLS_NOTION_API_TIMEOUT"> | Diagnostic$1<undefined, "SKILLS_NOTION_API_OUTPUT_TOO_LARGE"> | Diagnostic$1<undefined, "SKILLS_NOTION_CLI_START_FAILED"> | Diagnostic$1<undefined, "SKILLS_NOTION_RESPONSE_MISSING_FIELD"> | Diagnostic$1<undefined, "SKILLS_NOTION_RESPONSE_INVALID_FIELD"> | Diagnostic$1<undefined, "SKILLS_NOTION_INVALID_PACK"> | Diagnostic$1<undefined, "SKILLS_NOTION_INVALID_LIST_RESPONSE"> | Diagnostic$1<undefined, "SKILLS_NOTION_INVALID_DIRECTORY_RESPONSE"> | Diagnostic$1<undefined, "SKILLS_NOTION_INVALID_JSON"> | Diagnostic$1<undefined, "SKILLS_NOTION_INVALID_CURSOR"> | Diagnostic$1<undefined, "SKILLS_NOTION_NO_PACKS"> | Diagnostic$1<undefined, "SKILLS_NOTION_NO_MATCHING_PACKS"> | Diagnostic$1<undefined, "SKILLS_NOTION_PACK_CHANGED"> | Diagnostic$1<undefined, "SKILLS_NOTION_PACK_PREPARE_FAILED"> | Diagnostic$1<undefined, "SKILLS_NOTION_PACK_NO_SKILLS"> | Diagnostic$1<undefined, "SKILLS_USE_AGENT_UNSUPPORTED"> | Diagnostic$1<undefined, "SKILLS_USE_AGENT_COMMAND_NOT_FOUND"> | Diagnostic$1<undefined, "SKILLS_USE_AGENT_WILDCARD"> | Diagnostic$1<undefined, "SKILLS_USE_MULTIPLE_AGENTS"> | Diagnostic$1<undefined, "SKILLS_USE_NO_MATCHING_SKILL"> | Diagnostic$1<undefined, "SKILLS_SEARCH_FAILED"> | Diagnostic$1<undefined, "SKILLS_SOURCE_FETCH_FAILED"> | Diagnostic$1<undefined, "SKILLS_SOURCE_DISPOSED"> | Diagnostic$1<undefined, "SKILLS_DUPLICATE_SKILL_NAME"> | Diagnostic$1<undefined, "SKILLS_SKILL_CONTAINS_SYMLINKS"> | Diagnostic$1<undefined, "SKILLS_AGENT_NOT_ALLOWED"> | Diagnostic$1<undefined, "SKILLS_NO_TARGET_AGENTS"> | Diagnostic$1<undefined, "SKILLS_GLOBAL_INSTALL_UNSUPPORTED"> | Diagnostic$1<undefined, "SKILLS_INSTALL_FAILED"> | Diagnostic$1<undefined, "SKILLS_REMOVE_FAILED"> | Diagnostic$1<undefined, "SKILLS_LOCK_WRITE_FAILED"> | Diagnostic$1<undefined, "SKILLS_PROVIDER_ALREADY_REGISTERED">;
 };
 export declare const version: string;
 // #endregion
