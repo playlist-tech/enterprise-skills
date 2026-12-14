@@ -228,7 +228,7 @@ link to the repository diff between the installed and upstream revisions. This a
 
 It also reports project skills whose installed files differ from the content hash in
 `skills-lock.json` (`has local changes`). It exits with code 1 when any skill has an
-update or local changes, so it can gate CI.
+update or local changes, or when a source cannot be checked, so it can gate CI.
 
 ## `skills update`
 
@@ -312,7 +312,7 @@ npx skills remove frontend-design web-design-guidelines
 npx skills remove --global web-design-guidelines
 
 # Remove from specific agents only
-npx skills remove --agent claude-code cursor my-skill
+npx skills remove my-skill --agent claude-code cursor
 
 # Remove all lock-tracked skills without confirmation
 npx skills remove --all
