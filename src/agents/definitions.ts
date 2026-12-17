@@ -450,12 +450,6 @@ const AGENT_SPECS: Record<AgentType, AgentSpec> = {
     globalSkillsDir: '.junie/skills',
     detect: '.junie',
   },
-  'iflow-cli': {
-    displayName: 'iFlow CLI',
-    skillsDir: '.iflow/skills',
-    globalSkillsDir: '.iflow/skills',
-    detect: '.iflow',
-  },
   kilo: {
     displayName: 'Kilo Code',
     skillsDir: '.agents/skills',
@@ -570,8 +564,9 @@ const AGENT_SPECS: Record<AgentType, AgentSpec> = {
   },
   'qoder-cn': {
     displayName: 'Qoder CN',
-    skillsDir: '.qoder/skills',
-    globalSkillsDir: '.qoder-cn/skills',
+    skillsDir: '.agents/skills',
+    globalSkillsDir: '.agents/skills',
+    showInUniversalPrompt: false,
     detect: '.qoder-cn',
   },
   'qwen-code': {
@@ -821,6 +816,7 @@ const LEGACY_AGENT_PROJECT_SKILL_DIRS = [
   '.kilocode/skills',
   '.opencode/skills',
   '.pi/skills',
+  '.qoder/skills',
   '.zencoder/skills',
 ];
 
