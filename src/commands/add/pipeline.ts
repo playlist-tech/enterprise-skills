@@ -9,6 +9,7 @@ import { diagnostics, warn } from '../../diagnostics.ts';
 import {
   cloneRepo,
   cleanupTempDir,
+  getGitTreeHash,
   getHeadCommit,
   type SubmodulesPolicy,
 } from '../../sources/git.ts';
@@ -1021,6 +1022,8 @@ export function projectPlacement(
   };
 }
 
+type ResolveVia = (installedName: string) => string | undefined;
+
 /** Install fetched source at project scope and update lock (or verify without writing under `frozenLock`). */
 export async function installFromSource(
   fetched: FetchedSource,
@@ -1028,7 +1031,7 @@ export async function installFromSource(
     skills: string[];
     agents: AgentType[];
     subagents?: string[];
-    via?: string;
+    resolveVia?: ResolveVia;
     select?: (skills: Skill[]) => Promise<Skill[]>;
     frozenLock?: LocalSkillLockFile;
     installMode?: 'copy';
@@ -1073,7 +1076,7 @@ export async function installFromSource(
       if (options.subagents?.length) {
         for (const item of outcome.installed) item.subagents = options.subagents;
       }
-      await recordProjectLock(fetched, outcome.installed, options.via, { installMode });
+      await recordProjectLock(fetched, outcome.installed, options.resolveVia, { installMode });
     }
   } catch (error) {
     result.error = errorMessage(error);
@@ -1100,7 +1103,7 @@ export function createLockWriteFailureHandler(lockPath: string): LockWriteFailur
 export async function recordProjectLock(
   { parsed, resolved }: FetchedSource,
   installed: InstalledSkill[],
-  via?: string,
+  resolveVia?: ResolveVia,
   options: {
     cwd?: string;
     installMode?: 'copy';
@@ -1131,6 +1134,7 @@ export async function recordProjectLock(
         resolved.blobResult !== null
       );
     }
+    const via = resolveVia?.(skill.name);
     lockEntries.push({
       name: skill.name,
       entry: {
@@ -1247,8 +1251,11 @@ export async function recordGlobalLock(
           const hash = getSkillFolderHashFromTree(blobResult.tree, skillPathValue);
           if (hash) skillFolderHash = hash;
         } else if (parsed.type === 'github' && skillPathValue && cachedTree) {
-          const hash = getSkillFolderHashFromTree(cachedTree, skillPathValue);
-          if (hash) skillFolderHash = hash;
+          // The parent GitHub tree contains gitlinks, not the skills inside them.
+          skillFolderHash =
+            getSkillFolderHashFromTree(cachedTree, skillPathValue) ??
+            (tempDir ? await getGitTreeHash(tempDir, skillPathValue) : null) ??
+            '';
         } else if (skillPathValue && tempDir) {
           const skillDir = join(tempDir, dirname(skillPathValue));
           const hash = await computeSkillFolderHash(skillDir);
