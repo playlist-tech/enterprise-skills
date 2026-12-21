@@ -56,9 +56,12 @@ import {
 } from '../../skills/discovery.ts';
 import {
   fetchRepoTree,
+  fetchTreeSkillFrontmatters,
   findSkillMdPaths,
   getSkillFolderHashFromTree,
   type RepoTree,
+  type TreeSkillCandidate,
+  type TreeSkillFrontmatter,
 } from '../../sources/blob.ts';
 import { httpConcurrency, mapConcurrent } from '../../utils/concurrency.ts';
 import { parseSource } from '../../sources/parser.ts';
@@ -130,7 +133,7 @@ import type { AgentType, ParsedSource, Skill } from '../../types.ts';
 import { isAgentAllowed } from '../../api/config.ts';
 import type { AgentsConfig, SkillsConfig } from '../../api/types.ts';
 import { BOLD, CLEAR_LINE, DIM, RESET, TEXT } from '../../ui/color.ts';
-import { isInClackFlow, withClackWarnings } from '../../ui/prompts.ts';
+import { isInClackFlow, startJsonOutput, withClackWarnings } from '../../ui/prompts.ts';
 import { pruneSkipReason, type PruneLockEntry } from './prune.ts';
 
 type AnyLockEntry = SkillLockEntry | LocalSkillLockEntry;
@@ -186,6 +189,7 @@ type RecordDownloadUpdate = (
 
 const COMMIT_SHA_RE = /^[0-9a-f]{40}$/i;
 const MAX_NEW_SKILL_NAMES = 5;
+export const MAX_TREE_TIP_CANDIDATES = 20;
 
 function hasContentHash(entry: AnyLockEntry): boolean {
   return 'skillFolderHash' in entry && /^[0-9a-f]{64}$/i.test(entry.skillFolderHash);
@@ -259,7 +263,7 @@ function groupBy<T>(items: T[], keyOf: (item: T) => string): Map<string, T[]> {
   return grouped;
 }
 
-function countNormalizedSkillNames(skills: Skill[]): Map<string, number> {
+function countNormalizedSkillNames(skills: ReadonlyArray<{ name: string }>): Map<string, number> {
   const counts = new Map<string, number>();
   for (const skill of skills) {
     const key = sanitizeName(skill.name);
@@ -541,7 +545,12 @@ function placementResolver(global: boolean, agentsConfig?: AgentsConfig): Placem
   };
 }
 
-function reportInstall(counts: UpdateCounts, name: string, outcome: InstallOutcome): void {
+function reportInstall(
+  counts: UpdateCounts,
+  name: string,
+  outcome: InstallOutcome,
+  report?: ReportResult
+): void {
   const safeName = sanitizeMetadata(name);
   for (const failure of outcome.failed) {
     console.log(`  ${DIM}✗ ${failure}${RESET}`);
@@ -550,10 +559,12 @@ function reportInstall(counts: UpdateCounts, name: string, outcome: InstallOutco
     console.log(`  ${TEXT}✓${RESET} Updated ${safeName}`);
     counts.successCount++;
     counts.updatedNames?.add(name);
+    report?.(name, 'updated');
   } else {
     const detail = outcome.error ? `: ${outcome.error}` : '';
     console.log(`  ${DIM}✗ Failed to update ${safeName}${detail}${RESET}`);
     counts.failCount++;
+    report?.(name, 'failed', outcome.error ?? (outcome.failed.join('; ') || 'Installation failed'));
   }
 }
 
@@ -606,6 +617,13 @@ function parseUpdateSource(installUrl: string, sourceType: string): ParsedSource
 
 export type UpdateScope = 'project' | 'global' | 'both';
 
+/** Per-skill outcome for `update --json`; selected skills never reported are up to date. */
+type ReportResult = (
+  name: string,
+  status: 'updated' | 'failed' | 'skipped',
+  detail?: string
+) => void;
+
 export interface UpdateCheckOptions {
   global?: boolean;
   project?: boolean;
@@ -619,7 +637,9 @@ export interface UpdateCheckOptions {
   config?: SkillsConfig;
   source?: string;
   skills?: string[];
+  json?: boolean;
   reportOutdated?: (name: string, compareUrl?: string) => void;
+  reportResult?: ReportResult;
 }
 
 export function parseUpdateOptions(args: string[]): UpdateCheckOptions {
@@ -633,6 +653,7 @@ export function parseUpdateOptions(args: string[]): UpdateCheckOptions {
     audit: { type: 'boolean' },
     'no-telemetry': { type: 'boolean' },
     'no-config': { type: 'boolean' },
+    json: { type: 'boolean' },
     source: { type: 'string', value: 'a skill source', single: true },
   });
   const options: UpdateCheckOptions = {};
@@ -645,6 +666,7 @@ export function parseUpdateOptions(args: string[]): UpdateCheckOptions {
   if (values.audit) options.audit = true;
   if (values['no-telemetry']) options.noTelemetry = true;
   if (values['no-config']) options.noConfig = true;
+  if (values.json) options.json = true;
   if (values.source) options.source = values.source;
   if (positionals.length > 0) options.skills = positionals;
   return options;
@@ -789,17 +811,18 @@ export async function promptDeletions(
     deletedSkills = deletedSkills.filter((name) => matchesSkillFilter(name, options.skills));
   }
   if (deletedSkills.length === 0) return;
+  for (const name of deletedSkills) options.reportResult?.(name, 'skipped', 'Deleted upstream');
 
   console.log();
   console.log(
-    `${DIM}Warning:${RESET} The following skills from ${DIM}${source}${RESET} appear to have been deleted upstream:`
+    `${DIM}Warning:${RESET} The following skills from ${DIM}${sanitizeMetadata(source)}${RESET} appear to have been deleted upstream:`
   );
   for (const skillName of deletedSkills) {
-    console.log(`  ${DIM}•${RESET} ${skillName}`);
+    console.log(`  ${DIM}•${RESET} ${sanitizeMetadata(skillName)}`);
   }
 
   const removeSkill = (name: string, strict = false) => {
-    console.log(`${DIM}Removing${RESET} ${strict ? sanitizeMetadata(name) : name}…`);
+    console.log(`${DIM}Removing${RESET} ${sanitizeMetadata(name)}…`);
     return removeCommand([name], {
       yes: true,
       global: isGlobal,
@@ -852,10 +875,11 @@ export async function checkAndPromptForDeletions(
   if (resolution.ambiguousSkills.length > 0) {
     console.log();
     console.log(
-      `${DIM}Warning:${RESET} Multiple current paths match these skills from ${DIM}${source}${RESET}; skipping them rather than deleting or migrating the wrong skill:`
+      `${DIM}Warning:${RESET} Multiple current paths match these skills from ${DIM}${sanitizeMetadata(source)}${RESET}; skipping them rather than deleting or migrating the wrong skill:`
     );
     for (const name of resolution.ambiguousSkills) {
       console.log(`  ${DIM}•${RESET} ${sanitizeMetadata(name)}`);
+      options.reportResult?.(name, 'skipped', 'Multiple current paths match this skill');
     }
   }
 
@@ -1033,6 +1057,9 @@ export async function processWellKnownUpdates(
     const result = results[index]!;
     if (result.status === 'error') {
       counts.failCount += items.length;
+      for (const { name } of items) {
+        options.reportResult?.(name, 'failed', result.error ?? `Failed to check ${baseUrl}`);
+      }
       console.log(`  ${DIM}✗ Failed to check skills from ${baseUrl}${RESET}`);
       if (result.error) {
         console.log(`    ${result.error.replaceAll('\n', '\n    ')}`);
@@ -1095,7 +1122,12 @@ export async function processWellKnownUpdates(
             installMode: item.installMode,
           });
         }
-        reportInstall(counts, name, { ok: outcome.installed.length > 0, ...outcome });
+        reportInstall(
+          counts,
+          name,
+          { ok: outcome.installed.length > 0, ...outcome },
+          options.reportResult
+        );
       }
     } finally {
       await releaseSource(source);
@@ -1137,6 +1169,7 @@ async function processDownloadUpdates(
     printCheckingSource(url);
     if (!source.resolved) {
       counts.failCount += group.length;
+      for (const { name } of group) options.reportResult?.(name, 'failed', source.error);
       console.log(`  ${DIM}✗ Failed to check skills from ${url}: ${source.error}${RESET}`);
       continue;
     }
@@ -1154,6 +1187,7 @@ async function processDownloadUpdates(
           ) ?? named[0];
         if (!skill) {
           counts.failCount++;
+          options.reportResult?.(name, 'failed', 'No longer in this download');
           console.log(`  ${DIM}✗ ${sanitizeMetadata(name)} is no longer in this download${RESET}`);
           continue;
         }
@@ -1173,7 +1207,7 @@ async function processDownloadUpdates(
         if (outcome.ok) {
           await record(item, downloadSkillPath(rootDir, skill.path, skill.skillMdFile), hash);
         }
-        reportInstall(counts, name, outcome);
+        reportInstall(counts, name, outcome, options.reportResult);
       }
     } finally {
       await releaseSource(source);
@@ -1240,12 +1274,35 @@ function printNewGitSkillsTip(source: string, newSkills: string[], isGlobal: boo
   );
 }
 
-function findNewGitHubTreeSkills(
+async function readTreeSkillFrontmatters(
+  source: string,
+  branch: string,
+  candidates: readonly TreeSkillCandidate[]
+): Promise<Array<TreeSkillFrontmatter | null>> {
+  try {
+    const result = await fetchTreeSkillFrontmatters(source, branch, candidates, {
+      getToken: getGitHubToken,
+    });
+    return Array.isArray(result) ? result : [];
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * New skills in a GitHub repo tree that `--discover` could install.
+ * Pending candidates' SKILL.md files are read at the tree's commit (preferring
+ * anonymous raw.githubusercontent.com with Git blob SHA verification) up to a
+ * fixed cap so the tip applies the same eligibility rules as discovery
+ * (declared name, `metadata.internal`, unique names). Unreadable candidates
+ * are omitted rather than guessed.
+ */
+async function findNewGitHubTreeSkills(
   tree: RepoTree,
   entry: SkillLockEntry,
   locks: LockMap<SkillLockEntry>,
   onDisk: ReadonlySet<string>
-): string[] {
+): Promise<string[]> {
   const { placements, lockedNames, lockedSourcePaths } = trackedSourceNewSkillContext(
     entry,
     locks,
@@ -1256,11 +1313,7 @@ function findNewGitHubTreeSkills(
   if (skillPaths.length === 0) return [];
 
   const lockedPaths = new Set([...lockedSourcePaths].map((path) => path.toLowerCase()));
-  // Root SKILL.md hides nested skills without --full-depth.
-  if (skillPaths.some((path) => path.toLowerCase() === 'skill.md')) {
-    return lockedPaths.has('skill.md') ? [] : [''];
-  }
-
+  // Folder names of tracked skills stand in for their frontmatter names.
   const knownNames = new Set<string>([
     ...lockedNames,
     ...[...onDisk].map(sanitizeName),
@@ -1269,12 +1322,36 @@ function findNewGitHubTreeSkills(
       return dir === '.' ? [] : [sanitizeName(basename(dir))];
     }),
   ]);
+  const blobShas = new Map(
+    tree.tree
+      .filter((item) => item.type === 'blob' && item.mode !== '120000')
+      .map((item) => [item.path, item.sha])
+  );
+
+  // Match discoverSkills() without --full-depth: a valid, public root SKILL.md hides
+  // nested skills. Read its frontmatter rather than blindly suggesting an unnamed skill.
+  const rootSkillPath = skillPaths.find((path) => path.toLowerCase() === 'skill.md');
+  if (rootSkillPath) {
+    if (lockedPaths.has('skill.md')) return [];
+    const rootSha = blobShas.get(rootSkillPath);
+    if (!rootSha) return [];
+    const [rootFrontmatter] = await readTreeSkillFrontmatters(entry.source, tree.branch, [
+      { path: rootSkillPath, blobSha: rootSha },
+    ]);
+    if (!rootFrontmatter) return [];
+    if (!isInternalSkill(rootFrontmatter.metadata)) {
+      return knownNames.has(sanitizeName(rootFrontmatter.name)) ? [] : [rootFrontmatter.name];
+    }
+    // An internal root SKILL.md is skipped by discoverSkills(), which continues to nested skills.
+  }
+
   const hasProjectLock = tree.tree.some(
     (item) => item.type === 'blob' && item.path === 'skills-lock.json'
   );
-  const found: string[] = [];
+  const pending: TreeSkillCandidate[] = [];
   for (const skillPath of skillPaths) {
     const normalized = skillPath.replaceAll('\\', '/');
+    if (normalized.toLowerCase() === 'skill.md') continue;
     if (lockedPaths.has(normalized.toLowerCase())) continue;
     if (
       hasProjectLock &&
@@ -1282,13 +1359,28 @@ function findNewGitHubTreeSkills(
     ) {
       continue;
     }
-    const name = basename(dirname(normalized));
-    const key = sanitizeName(name);
-    if (knownNames.has(key)) continue;
-    knownNames.add(key);
-    found.push(name);
+    const folderName = basename(dirname(normalized));
+    // Cheap pre-filter: a folder already tracked or installed under its name is not new.
+    if (knownNames.has(sanitizeName(folderName))) continue;
+    const blobSha = blobShas.get(skillPath);
+    if (!blobSha) continue;
+    pending.push({ path: normalized, blobSha });
+    if (pending.length >= MAX_TREE_TIP_CANDIDATES) break;
   }
-  return found;
+  if (pending.length === 0) return [];
+
+  const frontmatters = await readTreeSkillFrontmatters(entry.source, tree.branch, pending);
+  const eligible = frontmatters.filter(
+    (frontmatter): frontmatter is TreeSkillFrontmatter =>
+      frontmatter !== null && !isInternalSkill(frontmatter.metadata)
+  );
+  const candidateCounts = countNormalizedSkillNames(eligible);
+  return eligible
+    .filter((frontmatter) => {
+      const key = sanitizeName(frontmatter.name);
+      return !knownNames.has(key) && candidateCounts.get(key) === 1;
+    })
+    .map((frontmatter) => frontmatter.name);
 }
 
 /** Report (or with `--discover`, install) new skills in a cloned Git source without overwriting existing targets. */
@@ -1798,7 +1890,7 @@ async function applyProjectClone(
         });
       }
     }
-    reportInstall(counts, item.name, outcome);
+    reportInstall(counts, item.name, outcome, options.reportResult);
   }
 
   return upToDateCount;
@@ -1817,6 +1909,11 @@ async function applyGlobalUpdates(
     const installUrl = buildUpdateInstallSource(update.entry);
     if (installUrl) return [{ ...update, installUrl }];
     counts.failCount++;
+    options.reportResult?.(
+      update.name,
+      'failed',
+      'Lock file is missing sourceUrl for this generic Git source'
+    );
     console.log(
       `  ${DIM}✗ Cannot update ${sanitizeMetadata(update.name)}: lock file is missing sourceUrl for this generic Git source${RESET}`
     );
@@ -1860,7 +1957,12 @@ async function applyGlobalUpdates(
             commit: source.resolved?.commit,
           });
         }
-        reportInstall(counts, name, { ok: outcome.installed.length > 0, ...outcome });
+        reportInstall(
+          counts,
+          name,
+          { ok: outcome.installed.length > 0, ...outcome },
+          options.reportResult
+        );
       }
       await releaseSource(source);
     }
@@ -1914,6 +2016,22 @@ async function findUnchangedProjectGroups(
   return unchangedGroups;
 }
 
+function selectScopeSkills(
+  isGlobal: boolean,
+  allLocked: LockMap,
+  options: UpdateCheckOptions
+): Array<LockedItem & { source: string }> {
+  return isGlobal
+    ? Object.entries(allLocked).flatMap(([name, entry]) =>
+        entry &&
+        matchesSkillFilter(name, options.skills) &&
+        matchesUpdateSource(entry, options.source)
+          ? [{ name, source: entry.source, entry }]
+          : []
+      )
+    : getProjectSkillsForUpdate(allLocked as LockMap<LocalSkillLockEntry>, options);
+}
+
 async function updateScopeSkills(
   isGlobal: boolean,
   options: UpdateCheckOptions = {}
@@ -1923,15 +2041,7 @@ async function updateScopeSkills(
   const updatedNames = new Set<string>();
   const counts: UpdateCounts = { successCount: 0, failCount: 0, updatedNames };
 
-  const selected: Array<LockedItem & { source: string }> = isGlobal
-    ? Object.entries(allLocked).flatMap(([name, entry]) =>
-        entry &&
-        matchesSkillFilter(name, options.skills) &&
-        matchesUpdateSource(entry, options.source)
-          ? [{ name, source: entry.source, entry }]
-          : []
-      )
-    : getProjectSkillsForUpdate(allLocked as LockMap<LocalSkillLockEntry>, options);
+  const selected = selectScopeSkills(isGlobal, allLocked, options);
 
   if (isGlobal ? Object.keys(allLocked).length === 0 : selected.length === 0) {
     if (!options.skills && !options.source) {
@@ -1971,6 +2081,7 @@ async function updateScopeSkills(
     } else if (isGlobal && (!entry.skillPath || (!hash && !isGitSourceType(entry.sourceType)))) {
       // Missing hash = migrated older lock; Git sources still check via skillPath and backfill on reinstall.
       const globalEntry = entry as SkillLockEntry;
+      options.reportResult?.(name, 'skipped', getSkipReason(globalEntry));
       skipped.push({
         name,
         reason: getSkipReason(globalEntry),
@@ -1979,6 +2090,7 @@ async function updateScopeSkills(
         ref: entry.ref,
       });
     } else if (!isGlobal && !entry.skillPath) {
+      options.reportResult?.(name, 'skipped', 'Installed before skillPath tracking');
       legacy.push(item as LegacyProjectSkill);
     } else {
       gitItems.push({ name, entry });
@@ -2144,6 +2256,11 @@ async function updateScopeSkills(
 
     if (checkout.kind === 'error') {
       counts.failCount += items.length;
+      const reason =
+        checkout.reason === 'missing-source-url'
+          ? 'Lock file is missing sourceUrl for this generic Git source'
+          : `Failed to check skills from ${source}`;
+      for (const { name } of items) options.reportResult?.(name, 'failed', reason);
       if (isGlobal) {
         console.log(`  ${DIM}✗ Failed to check skills from ${source}${RESET}`);
       } else {
@@ -2168,7 +2285,7 @@ async function updateScopeSkills(
         await compareGlobalSkill(name, entry, resolvedPath, latestHash);
       }
       if (!options.discover) {
-        const newSkills = findNewGitHubTreeSkills(
+        const newSkills = await findNewGitHubTreeSkills(
           checkout.tree,
           firstEntry as SkillLockEntry,
           currentLocks as LockMap<SkillLockEntry>,
@@ -2274,6 +2391,11 @@ async function updateScopeSkills(
         }
       } catch (error) {
         if (diagnostics.SKILLS_AUDIT_BLOCKED.is(error)) throw error;
+        if (isGlobal || !checked) {
+          for (const { name } of items) {
+            options.reportResult?.(name, 'failed', `Failed to check skills from ${source}`);
+          }
+        }
         if (isGlobal) {
           console.log(`  ${DIM}✗ Failed to check skills from ${source}${RESET}`);
           counts.failCount += items.length;
@@ -2395,6 +2517,83 @@ export function printLegacyProjectSkills(legacy: LegacyProjectSkill[]): void {
   }
 }
 
+/** `update --json`: update without prompts and print one entry per selected skill on stdout. */
+async function runUpdateJson(options: UpdateCheckOptions): Promise<void> {
+  const json: Array<Record<string, unknown>> = [];
+  const emit = startJsonOutput(json);
+  try {
+    if (!options.yes) {
+      const error = 'The --json flag requires --yes to run non-interactively.';
+      console.error(error);
+      json.push({ status: 'failed', error });
+      process.exitCode = 1;
+      return;
+    }
+
+    const scope = await resolveUpdateScope(options);
+    let totalSuccess = 0;
+    let totalFail = 0;
+    for (const isGlobal of scope === 'both' ? [true, false] : [scope === 'global']) {
+      const selected = selectScopeSkills(isGlobal, await readScopeLock(isGlobal), options);
+      const reported = new Map<string, { status: string; detail?: string }>();
+      const { successCount, failCount } = await updateScopeSkills(isGlobal, {
+        ...options,
+        reportResult: (name, status, detail) => {
+          // A failure stays failed even if a later step reports the skill again.
+          if (reported.get(name)?.status !== 'failed') reported.set(name, { status, detail });
+        },
+      });
+      totalSuccess += successCount;
+      totalFail += failCount;
+
+      const locks = await readScopeLock(isGlobal);
+      const hashOf = (name: string) => {
+        const entry = locks[name];
+        if (!entry) return null;
+        return (
+          (isGlobal
+            ? (entry as SkillLockEntry).skillFolderHash
+            : (entry as LocalSkillLockEntry).computedHash) || null
+        );
+      };
+      const sources = new Map(selected.map((item) => [item.name, item.source]));
+      // New skills installed by --discover are not part of the selection; report updated/failed only.
+      const names = [
+        ...sources.keys(),
+        ...[...reported]
+          .filter(([name, { status }]) => !sources.has(name) && status !== 'skipped')
+          .map(([name]) => name),
+      ];
+      for (const name of names) {
+        const { status, detail } = reported.get(name) ?? { status: 'up_to_date' };
+        const pruned = detail === 'Deleted upstream' && !locks[name];
+        json.push({
+          name,
+          scope: isGlobal ? 'global' : 'project',
+          source: sources.get(name) ?? null,
+          status,
+          hash: status === 'updated' || status === 'up_to_date' ? hashOf(name) : null,
+          ...(status === 'failed' && { error: detail ?? 'Update failed' }),
+          ...(status === 'skipped' && {
+            reason: pruned ? 'Deleted upstream; removed by --prune' : detail,
+          }),
+        });
+      }
+    }
+
+    if (totalFail > 0) process.exitCode = 1;
+    track({
+      event: 'update',
+      scope,
+      skillCount: String(totalSuccess + totalFail),
+      successCount: String(totalSuccess),
+      failCount: String(totalFail),
+    });
+  } finally {
+    emit();
+  }
+}
+
 export async function runUpdate(
   args: string[] = [],
   mode: 'update' | 'check' = 'update',
@@ -2403,6 +2602,11 @@ export async function runUpdate(
   if (!isInClackFlow()) return withClackWarnings(() => runUpdate(args, mode, config));
   const options = parseUpdateOptions(args);
   if (config) options.config = config;
+  if (options.json) {
+    // Only `update` supports --json; `check` keeps rejecting it.
+    if (mode === 'check') throw diagnostics.SKILLS_UNKNOWN_OPTION({ option: '--json' });
+    return runUpdateJson(options);
+  }
 
   let outdatedCount = 0;
   let modifiedCount = 0;
