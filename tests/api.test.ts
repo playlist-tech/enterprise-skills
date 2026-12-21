@@ -35,7 +35,12 @@ const AGENT_HOME_KEYS = [
   'CODEX_HOME',
   'FLATPAK_XDG_CONFIG_HOME',
   'GROK_HOME',
+  'HERMES_DATA_DIR_SUFFIX',
   'HERMES_HOME',
+  'LOCALAPPDATA',
+  'OPENCLAW_HOME',
+  'OPENCLAW_STATE_DIR',
+  'QWEN_HOME',
   'REASONIX_HOME',
   'SARVAM_HOME',
   'VIBE_HOME',
@@ -638,6 +643,30 @@ describe('skill paths and duplicate names', () => {
       duplicates: 'error',
     });
     await handle.dispose();
+  });
+
+  it('keeps a skill whose folder the other scope also locks when cwd is home', async () => {
+    const home = process.env.HOME!;
+    const agents = ['universal'];
+    writeSkill(join(source, 'skills'), 'Code Review');
+    await api.installSkills(source, { cwd: home, agents, skills: ['Code Review'] });
+    await api.installSkills(source, {
+      cwd: home,
+      scope: 'global',
+      agents,
+      skills: ['beta'],
+      rename: { beta: 'code-review' },
+    });
+
+    await expectCode(
+      api.removeSkills(['Code Review'], { cwd: home }),
+      'SKILLS_INSTALL_NAME_COLLISION'
+    );
+    await expectCode(
+      api.removeSkills(['code-review'], { cwd, scope: 'global' }),
+      'SKILLS_INSTALL_NAME_COLLISION'
+    );
+    expect(existsSync(join(home, '.agents/skills/code-review/SKILL.md'))).toBe(true);
   });
 
   it('rejects colliding skill names against tracked skills and isolates lockfile: false', async () => {

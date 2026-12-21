@@ -73,6 +73,8 @@ For GitHub tree lookups, `skills` tries anonymous API calls, then `GITHUB_TOKEN`
 | `--gitignore` | Add project-scoped skill paths to `.gitignore` (skips already-ignored folders) |
 | `--no-gitignore` | Leave `.gitignore` untouched (overrides `gitignore: always` in config) |
 
+The interactive scope prompt preselects the scope you chose last time. Set a permanent default with `skills config set -g scope global`.
+
 `--exclude` accepts comma-separated values and repeats. Escape a literal comma with `--exclude 'draft-one\,two'`. Both `--skill` and `--exclude` use Node glob syntax; match a comma inside an alternative with an extglob such as `'draft-@(one,two|three)'` (matching `draft-one,two` and `draft-three`). Persistent exclusions live under `exclude` in `skills.config.yaml` or `~/.config/skills/config.yaml`. CLI `--exclude` unions with configured `exclude` (local config overrides global per key). Pass `--no-config` to ignore config exclusions for one run.
 
 ### Examples
@@ -308,7 +310,7 @@ Aliases: `skills i` (behaves like `skills add` when given a source), `skills exp
 npx skills install
 ```
 
-`skills install` restores locked sources into `.agents/skills/` and links them into agent directories. Skills in `.agents/skills/` matching their lock hash stay untouched and receive any missing agent links; mismatched skills restore from source. Pass `--force` to reinstall every skill. Install npm dependencies before running restore; npm entries sync from dependencies on disk without running npm.
+`skills install` restores locked sources into `.agents/skills/` and links them into agent directories. Each repository is fetched once per locked ref or commit, and its locked skills are read directly by their recorded `skillPath` (falling back to a full walk when a skill moved inside its repository, updating `skillPath` in the lock). A skill missing upstream is reported without stopping the rest, and the command exits with code `1`. Skills in `.agents/skills/` matching their lock hash stay untouched and receive any missing agent links; mismatched skills restore from source. Pass `--force` to reinstall every skill. Install npm dependencies before running restore; npm entries sync from dependencies on disk without running npm.
 
 To mix authored skills with installed ones in `.agents/skills/`, add external skills with `skills add <owner/repo> --gitignore` so Git ignores only the installed copies. Commit your authored skills, `.gitignore`, and `skills-lock.json`, then run `skills install` after cloning to restore the ignored skills.
 

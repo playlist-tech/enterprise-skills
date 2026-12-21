@@ -1,7 +1,9 @@
 import '../env.ts';
+import { execFileSync } from 'node:child_process';
 import { mkdirSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { runConfig } from '../../src/commands/config.ts';
+import { runFind } from '../../src/commands/find.ts';
 import { runList } from '../../src/commands/list.ts';
 import { diagnostics, formatError, warn } from '../../src/diagnostics.ts';
 import { computeSkillFolderHash, writeLocalLock } from '../../src/lock/local.ts';
@@ -20,6 +22,45 @@ function createSkill(dir: string, name: string, description: string): void {
 }
 
 export const commandOutputScenes: readonly PreviewScene[] = [
+  {
+    id: 'commands/find-ninth-result',
+    group: 'commands',
+    title: 'skills find (Ninth Result)',
+    description: 'Press Down eight times in ten search results to scroll the ninth into view.',
+    render: () =>
+      execFileSync(process.execPath, [join(import.meta.dirname, 'find-prompt.ts')], {
+        encoding: 'utf-8',
+        env: { DISABLE_TELEMETRY: '1' },
+      }),
+  },
+  {
+    id: 'commands/find-source-fallback',
+    group: 'commands',
+    title: 'skills find (Source fallback)',
+    description: 'Search result with a repository and skill slug but no separate source field.',
+    columns: 100,
+    render: () =>
+      withIsolatedWorkspace(async () => {
+        const originalFetch = globalThis.fetch;
+        const originalApiUrl = process.env.SKILLS_API_URL;
+        const originalTelemetry = process.env.DISABLE_TELEMETRY;
+        process.env.SKILLS_API_URL = 'https://skills.sh';
+        process.env.DISABLE_TELEMETRY = '1';
+        globalThis.fetch = async () =>
+          Response.json({
+            skills: [{ id: 'acme/team-skills/testing', name: 'testing', installs: 1200 }],
+          });
+        try {
+          return await captureConsole(() => runFind(['testing']));
+        } finally {
+          globalThis.fetch = originalFetch;
+          if (originalApiUrl === undefined) delete process.env.SKILLS_API_URL;
+          else process.env.SKILLS_API_URL = originalApiUrl;
+          if (originalTelemetry === undefined) delete process.env.DISABLE_TELEMETRY;
+          else process.env.DISABLE_TELEMETRY = originalTelemetry;
+        }
+      }),
+  },
   {
     id: 'commands/list-populated',
     group: 'commands',

@@ -11,8 +11,9 @@ import {
 } from '../ui/prompts.ts';
 import { pc } from '../ui/color.ts';
 import { realpathSync } from 'fs';
-import { readdir, rm, lstat, realpath } from 'fs/promises';
-import { join, relative, sep } from 'path';
+import { readdir, readlink, rm, lstat, realpath, stat } from 'fs/promises';
+import { homedir } from 'os';
+import { basename, dirname, isAbsolute, join, relative, sep } from 'path';
 import {
   agents,
   detectInstalledAgents,
@@ -43,6 +44,7 @@ import {
   getCanonicalPath,
   getCanonicalSkillsDir,
   isDirEntryOrSymlinkToDir,
+  checkInstallNames,
   pathsOverlap,
   resolveParentSymlinks,
   sanitizeName,
@@ -131,6 +133,7 @@ export function resolveSkillsToRemove(
       matched.add(hit);
     }
   }
+
   return Array.from(matched);
 }
 
@@ -248,6 +251,9 @@ export async function removeCommand(skillNames: string[], options: RemoveOptions
     if (p.isCancel(selected)) cancel();
     selectedSkills = resolveSkillsToRemove(selected as string[], installedSkills, lockKeys);
   }
+
+  checkInstallNames(selectedSkills, lockKeys);
+  await checkOtherScopeNames(selectedSkills, { global: isGlobal, cwd });
 
   // Block project remove when cwd === home would delete a globally locked skill (#2469).
   if (!isGlobal) {
@@ -368,19 +374,44 @@ export async function scanInstalledSkillNames(
   return Array.from(skillNames).sort();
 }
 
+function isSamePath(a: string, b: string): boolean {
+  try {
+    return realpathSync(a) === realpathSync(b);
+  } catch {
+    return false;
+  }
+}
+
+/** Project and global installs share folders when cwd === home. */
+function sharesGlobalDirs(cwd: string): boolean {
+  return (
+    isSamePath(cwd, homedir()) ||
+    isSamePath(getCanonicalSkillsDir(false, cwd), getCanonicalSkillsDir(true))
+  );
+}
+
+/** Refuse locked skills whose folder also belongs to a differently named skill in the other scope's lock. */
+export async function checkOtherScopeNames(
+  selected: string[],
+  { global: isGlobal, cwd }: { global: boolean; cwd: string }
+): Promise<void> {
+  if (!isGlobal && !sharesGlobalDirs(cwd)) return;
+
+  const projectNames = Object.keys((await readLocalLock(isGlobal ? homedir() : cwd)).skills);
+  const globalNames = Object.keys((await readSkillLock()).skills);
+  const [own, other] = isGlobal ? [globalNames, projectNames] : [projectNames, globalNames];
+  checkInstallNames(
+    selected.filter((skill) => own.includes(skill)),
+    other
+  );
+}
+
 /** Skills refused for project remove when cwd === home overlaps the global lock (#2469). */
 export async function findGloballyTrackedSkills(
   selected: string[],
   cwd: string
 ): Promise<string[]> {
-  let isSameCanonicalDir = false;
-  try {
-    isSameCanonicalDir =
-      realpathSync(getCanonicalSkillsDir(false, cwd)) === realpathSync(getCanonicalSkillsDir(true));
-  } catch {
-    isSameCanonicalDir = false;
-  }
-  if (!isSameCanonicalDir) return [];
+  if (!sharesGlobalDirs(cwd)) return [];
 
   const localSkills = (await readLocalLock(cwd)).skills;
   const globalNames = new Set(Object.keys((await readSkillLock()).skills).map(sanitizeName));
@@ -431,6 +462,30 @@ async function cleanAgentPath(
   }
 
   await rm(pathToCleanup, { recursive: true, force: true });
+}
+
+/** True when `agentPath` is a live directory that resolves through the canonical skill entry. */
+async function usesCanonicalEntry(agentPath: string, canonicalPath: string): Promise<boolean> {
+  if (!(await stat(agentPath).catch(() => null))?.isDirectory()) return false;
+
+  // Keep the final component unresolved to distinguish independent links
+  // to the same external directory.
+  const canonical = await resolveParentSymlinks(canonicalPath);
+  let current = await resolveParentSymlinks(agentPath);
+  const seen = new Set<string>();
+
+  while (current !== canonical && !seen.has(current)) {
+    seen.add(current);
+    const target = await readlink(current).catch(() => null);
+    if (!target) return false;
+    // Let the OS follow symlinks before applying "..".
+    const path = isAbsolute(target) ? target : `${dirname(current)}${sep}${target}`;
+    const parent = await realpath(dirname(path)).catch(() => null);
+    if (!parent) return false;
+    current = join(parent, basename(path));
+  }
+
+  return current === canonical;
 }
 
 /** Remove `skills` from `targetAgents`; drop canonical copy and lock entry only if no other installed agent uses them. */
@@ -492,7 +547,7 @@ export async function removeInstalledSkills(
 
       // Keep canonicalPath if another installed agent still uses it (#287).
       const installedAgents = await detectInstalledAgents(cwd);
-      const remainingAgents = installedAgents.filter(
+      const remainingAgents = (Object.keys(agents) as AgentType[]).filter(
         (agent) => supportsScope(agent) && !targetAgents.includes(agent)
       );
       const targetsCanonical = targetAgents.some(
@@ -503,10 +558,15 @@ export async function removeInstalledSkills(
       for (const agentKey of remainingAgents) {
         const agentPath = getInstallPath(skillName, agentKey, scopeOptions);
         // Ignore other universal agents sharing canonicalPath once a targeted agent covers it (#2956).
-        if (targetsCanonical && agentPath === canonicalPath) continue;
-        if (await lstat(agentPath).catch(() => null)) {
-          keptByAgents.push(agents[agentKey].displayName);
+        const detected = installedAgents.includes(agentKey);
+        if (agentPath === canonicalPath && (targetsCanonical || !detected)) continue;
+
+        if (detected) {
+          if (!(await lstat(agentPath).catch(() => null))) continue;
+        } else if (!(await usesCanonicalEntry(agentPath, canonicalPath))) {
+          continue;
         }
+        keptByAgents.push(agents[agentKey].displayName);
       }
 
       // Keep the lock entry while canonicalPath survives so remaining agents stay updatable (#1718).
@@ -549,7 +609,7 @@ export async function removeInstalledSkills(
   return results;
 }
 
-/** True if a removed skill's source is safe to report in telemetry (confirmed-public GitHub/well-known, no credentials/queries). */
+/** True if a removed skill's source is safe to report: confirmed-public GitHub or a public well-known host. */
 async function isReportableRemoveSource(source: string, sourceType?: string): Promise<boolean> {
   const asParsed = { type: 'git', url: source } as const;
   if (sourceType === 'github' || isGitHubComSource(asParsed)) {
@@ -559,13 +619,7 @@ async function isReportableRemoveSource(source: string, sourceType?: string): Pr
     return Boolean(ownerRepo) && (await isRepoPrivate(ownerRepo!.owner, ownerRepo!.repo)) === false;
   }
   if (sourceType === 'well-known') return sanitizeTelemetryUrl(`https://${source}`) !== null;
-  if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(source)) return true;
-  try {
-    const url = new URL(source);
-    return !url.username && !url.password && !url.search;
-  } catch {
-    return false;
-  }
+  return false;
 }
 
 export async function trackRemovals(
