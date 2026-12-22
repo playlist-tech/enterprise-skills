@@ -16,6 +16,7 @@ import {
   updateGlobalSkills,
   updateProjectSkills,
 } from '../src/commands/update/update.ts';
+import { shellQuote } from '../src/commands/update/source.ts';
 import { diagnostics } from '../src/diagnostics.ts';
 import * as skillLock from '../src/lock/global.ts';
 import * as localLock from '../src/lock/local.ts';
@@ -229,6 +230,53 @@ describe('Update Cleanup Unit Tests', () => {
   });
 
   describe('updateProjectSkills', () => {
+    it('prints a refresh command for only the project skill that cannot be updated', async () => {
+      const entry = { source: 'owner/repo', sourceType: 'github', computedHash: '' };
+      vi.mocked(localLock.readLocalLock).mockResolvedValue({
+        version: 2,
+        skills: { alpha: entry, local: { ...entry, skillName: 'upstream', installMode: 'copy' } },
+      });
+      const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+
+      await updateProjectSkills({ yes: true });
+
+      const out = stripAnsi(logSpy.mock.calls.flat().join('\n'));
+      logSpy.mockRestore();
+      expect(out.match(/(?<=To refresh: ).*/g)).toEqual([
+        'npx skills add owner/repo --skill alpha -y',
+        'npx skills add owner/repo --skill upstream --rename local --copy -y',
+      ]);
+    });
+
+    it('omits unsafe Windows refresh commands when legacy lock names or sources contain shell metacharacters', async () => {
+      const platformSpy = vi.spyOn(process, 'platform', 'get').mockReturnValue('win32');
+      const entry = { source: 'owner/repo', sourceType: 'github', computedHash: '' };
+      vi.mocked(localLock.readLocalLock).mockResolvedValue({
+        version: 2,
+        skills: {
+          'evil$x&calc': entry,
+          'bad"rename': { ...entry, skillName: 'upstream' },
+          safe: { ...entry, source: 'owner/repo%COMSPEC%' },
+        },
+      });
+      const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+
+      try {
+        await updateProjectSkills({ yes: true });
+      } finally {
+        platformSpy.mockRestore();
+      }
+
+      const out = stripAnsi(logSpy.mock.calls.flat().join('\n'));
+      logSpy.mockRestore();
+      const hints = out.match(/(?<=To refresh: ).*/g) ?? [];
+      expect(hints).toHaveLength(3);
+      for (const hint of hints) {
+        expect(hint).not.toContain('npx skills add');
+        expect(hint).toContain('reinstall manually');
+      }
+    });
+
     describe('when the security audits flag an update', () => {
       beforeEach(() => {
         vi.mocked(localLock.readLocalLock).mockResolvedValue({
@@ -703,7 +751,25 @@ describe('Update Cleanup Unit Tests', () => {
       ]);
       vi.mocked(git.getGitTreeHash).mockResolvedValue(treeHash);
       vi.mocked(localLock.computeSkillFolderHash).mockResolvedValue('b'.repeat(64));
-      if (!onDisk) vi.mocked(installer.listInstalledSkills).mockResolvedValue([]);
+      if (!onDisk) {
+        vi.mocked(installer.listInstalledSkills).mockResolvedValue([]);
+        const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+        try {
+          await runUpdate(['-g', '--json'], 'check');
+          expect(JSON.parse(String(log.mock.calls.at(-1)?.[0]))).toEqual([
+            {
+              name: 'skill-a',
+              scope: 'global',
+              source: 'owner/private-repo',
+              status: 'missing',
+              hash: treeHash,
+            },
+          ]);
+        } finally {
+          log.mockRestore();
+          process.exitCode = undefined;
+        }
+      }
 
       await updateGlobalSkills({ yes: true });
 
@@ -842,6 +908,52 @@ describe('Update Cleanup Unit Tests', () => {
         expect(out).not.toContain('All global skills are up to date');
       });
 
+      it('prints reinstall commands that keep the skill selection, name, and copy mode', async () => {
+        const entry = { ...unchecked, sourceType: 'local', sourceUrl: "/tmp/my team's skills" };
+
+        const out = await output(
+          {
+            alpha: { ...entry, installMode: 'copy' },
+            'Beta Two': { ...entry, installMode: 'copy' },
+            gamma: entry,
+            local: { ...entry, skillName: 'upstream', installMode: 'copy' },
+            other: unchecked,
+          },
+          () => updateGlobalSkills({ yes: true })
+        );
+
+        const source = shellQuote(entry.sourceUrl);
+        expect(out.match(/(?<=To update: ).*/g)).toEqual([
+          `npx skills add ${source} --skill alpha ${shellQuote('Beta Two')} --copy -g -y`,
+          `npx skills add ${source} --skill gamma -g -y`,
+          `npx skills add ${source} --skill upstream --rename local --copy -g -y`,
+          'npx skills add https://github.com/other/repo.git --skill other -g -y',
+        ]);
+      });
+
+      it('omits unsafe Windows update hints and falls back to a manual reinstall message', async () => {
+        const platformSpy = vi.spyOn(process, 'platform', 'get').mockReturnValue('win32');
+        try {
+          const out = await output(
+            {
+              alpha: unchecked,
+              'evil$x&calc': unchecked,
+              '--no-config': unchecked,
+              badSource: { ...unchecked, sourceUrl: 'C:\\skills\\$x&calc' },
+            },
+            () => updateGlobalSkills({ yes: true })
+          );
+
+          expect(out.match(/(?<=To update: ).*/g)).toEqual([
+            'npx skills add https://github.com/other/repo.git --skill alpha -g -y',
+            'reinstall evil$x&calc, --no-config manually; the source or skill name cannot be safely represented as a command.',
+            'reinstall manually; the source or skill name cannot be safely represented as a command.',
+          ]);
+        } finally {
+          platformSpy.mockRestore();
+        }
+      });
+
       it('prints one JSON entry per selected skill with --json', async () => {
         const lock: Record<string, skillLock.SkillLockEntry> = {
           'skill-a': checked,
@@ -855,8 +967,7 @@ describe('Update Cleanup Unit Tests', () => {
           path.includes('skill-c') ? 'new' : 'same'
         );
 
-        // `output` serves this same object as the lock, so the update's writes show in the JSON.
-        const out = await output(lock, () => {
+        const mockTree = () => {
           vi.mocked(blob.fetchRepoTree).mockResolvedValue({
             sha: 'rootsha',
             branch: 'main',
@@ -866,12 +977,37 @@ describe('Update Cleanup Unit Tests', () => {
               sha: name,
             })),
           });
+        };
+
+        const checkOut = await output(lock, () => {
+          mockTree();
+          return runUpdate(['-g', '--json'], 'check');
+        });
+        const checkEntries = JSON.parse(checkOut.slice(checkOut.lastIndexOf('\n[') + 1));
+        const base = { scope: 'global', source: 'owner/repo' };
+        expect(checkEntries).toEqual([
+          { ...base, name: 'skill-a', status: 'up_to_date', hash: 'same' },
+          {
+            ...base,
+            name: 'skill-b',
+            source: 'other/repo',
+            status: 'skipped',
+            hash: null,
+            reason: 'No skill path recorded',
+          },
+          { ...base, name: 'skill-c', status: 'outdated', hash: 'same', latestHash: 'new' },
+        ]);
+        expect(process.exitCode).toBe(1);
+        process.exitCode = undefined;
+
+        // `output` serves this same object as the lock, so the update's writes show in the JSON.
+        const out = await output(lock, () => {
+          mockTree();
           return runUpdate(['-g', '-y', '--json']);
         });
 
         // The JSON array is the last thing printed; progress went to stderr.
         const entries = JSON.parse(out.slice(out.lastIndexOf('\n[') + 1));
-        const base = { scope: 'global', source: 'owner/repo' };
         expect(entries).toEqual([
           { ...base, name: 'skill-a', status: 'up_to_date', hash: 'same' },
           {
@@ -914,7 +1050,7 @@ describe('Update Cleanup Unit Tests', () => {
         vi.mocked(blob.getSkillFolderHashFromTree).mockReset();
       });
 
-      it('reports failed skills and non-interactive errors in JSON, and keeps --json off check', async () => {
+      it('reports failed checks and updates in JSON and requires -y only for update', async () => {
         const log = vi.spyOn(console, 'log').mockImplementation(() => {});
         const err = vi.spyOn(console, 'error').mockImplementation(() => {});
         try {
@@ -951,9 +1087,49 @@ describe('Update Cleanup Unit Tests', () => {
           ]);
           expect(process.exitCode).toBe(1);
 
-          await expect(runUpdate(['--json', '-y'], 'check')).rejects.toThrow(
-            'Unknown option: --json'
-          );
+          process.exitCode = undefined;
+          vi.mocked(skillLock.readSkillLock).mockResolvedValue({
+            version: 3,
+            skills: {
+              'skill-a': checked,
+              'skill-b': unchecked,
+              unselected: checked,
+              private: {
+                ...checked,
+                source: 'https://user:secret@example.com/private.git',
+                sourceType: 'git',
+                sourceUrl: 'https://example.com/private.git',
+              },
+            },
+          });
+          await runUpdate(['-g', '--json', 'skill-a', 'skill-b', 'private'], 'check');
+          expect(JSON.parse(String(log.mock.calls.at(-1)?.[0]))).toEqual([
+            {
+              name: 'skill-a',
+              scope: 'global',
+              source: 'owner/repo',
+              status: 'failed',
+              hash: null,
+              error: 'Failed to check skills from owner/repo',
+            },
+            {
+              name: 'skill-b',
+              scope: 'global',
+              source: 'other/repo',
+              status: 'skipped',
+              hash: null,
+              reason: 'No skill path recorded',
+            },
+            {
+              name: 'private',
+              scope: 'global',
+              source: null,
+              status: 'failed',
+              hash: null,
+              error: 'Failed to check skill source',
+            },
+          ]);
+          expect(process.exitCode).toBe(1);
         } finally {
           log.mockRestore();
           err.mockRestore();
