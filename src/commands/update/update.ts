@@ -1627,8 +1627,9 @@ async function findRestorableProjectSkill(
   if (restore.ref !== commit) return;
 
   const sourceName = sourceNameOf({ name, skillName: entry.skillName });
+  const subpath = lockedSubpathForUpdate(entry) ?? restore.subpath;
   const { resolved } = await fetchSource({
-    parsed: { type: 'local', url: tempDir, localPath: tempDir, subpath: restore.subpath },
+    parsed: { type: 'local', url: tempDir, localPath: tempDir, subpath },
     skills: [sourceName],
   });
   const selected = filterSkills(resolved?.skills ?? [], [sourceName]);
@@ -1672,7 +1673,9 @@ async function readLockedSkills(
     if (!isSkillWithin(realRoot, dirname(skillMdPath), basename(skillMdPath))) return null;
     validatedPaths.push(skillMdPath);
   }
-  const parsed = await Promise.all(validatedPaths.map((skillMdPath) => parseSkillMd(skillMdPath)));
+  const parsed = await Promise.all(
+    validatedPaths.map((skillMdPath) => parseSkillMd(skillMdPath, { includeInternal: true }))
+  );
   if (parsed.some((skill) => !skill)) return null;
   return parsed as Skill[];
 }

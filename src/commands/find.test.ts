@@ -222,6 +222,21 @@ it.each(['success', 'empty'])(
   }
 );
 
+it('ignores Enter while a new query is waiting to replace displayed results', async () => {
+  const install = mockSelection();
+  await withPrompt(async ({ stdin, queries }) => {
+    stdin.write('re');
+    await vi.advanceTimersByTimeAsync(300);
+    stdin.write('act');
+    stdin.write('\r');
+    await vi.advanceTimersByTimeAsync(300);
+    expect(install).not.toHaveBeenCalled();
+    expect(queries()).toEqual(['re', 'react']);
+    stdin.write('\r');
+  });
+  expect(install).toHaveBeenCalledTimes(1);
+});
+
 it('invalidates an earlier search even when the same query is retyped', async () => {
   await withPrompt(async ({ stdin, write, queries }) => {
     const first = Promise.withResolvers<Response>();
@@ -301,6 +316,43 @@ describe('searchSkills', () => {
       'next-bundle-optimizer',
       'bundle-analyzer',
       'next-perf',
+    ]);
+  });
+
+  it('prints reusable add arguments for mixed repository and well-known results', async () => {
+    const url = 'https://registry.example/catalog';
+    stubSearch({
+      test: [
+        skill('demo', 4),
+        { id: 'test', source: url, name: 'test', installs: 2 },
+        {
+          id: 'vercel.com/deploy-to-vercel',
+          source: 'vercel.com',
+          name: 'deploy-to-vercel',
+          installs: 1,
+        },
+        { id: 'review', source: `${url}#overview`, name: 'Review %20', installs: 1 },
+      ],
+    });
+    vi.stubEnv('DISABLE_TELEMETRY', '1');
+    vi.stubEnv('SKILLS_API_URL', 'https://skills.sh');
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+
+    await runFind(['test']);
+
+    const output = stripVTControlCharacters(log.mock.calls.flat().join('\n'));
+    const args = Array.from(output.matchAll(/^(\S+) \d+ installs?$/gm), (match) => match[1]!);
+    expect(args).toEqual([
+      'owner/repo@demo',
+      'https://registry.example/catalog#@test',
+      'https://vercel.com#@deploy-to-vercel',
+      'https://registry.example/catalog#@Review%20%2520',
+    ]);
+    expect(args.map(parser.parseAddSource)).toMatchObject([
+      { skillFilter: 'demo' },
+      { type: 'well-known', url, skillFilter: 'test' },
+      { type: 'well-known', url: 'https://vercel.com', skillFilter: 'deploy-to-vercel' },
+      { type: 'well-known', url, skillFilter: 'Review %20' },
     ]);
   });
 
