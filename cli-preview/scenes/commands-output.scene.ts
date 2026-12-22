@@ -2,6 +2,7 @@ import '../env.ts';
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { runConfig } from '../../src/commands/config.ts';
 import { runFind } from '../../src/commands/find.ts';
 import { runList } from '../../src/commands/list.ts';
@@ -9,6 +10,7 @@ import { diagnostics, formatError, warn } from '../../src/diagnostics.ts';
 import { computeSkillFolderHash, writeLocalLock } from '../../src/lock/local.ts';
 import { BOLD, DIM, pc, RESET } from '../../src/ui/color.ts';
 import { errorOutro, p, withClackWarnings } from '../../src/ui/prompts.ts';
+import { runCli } from '../../src/utils/test-utils.ts';
 import { captureConsole, normalizeOutput, withIsolatedWorkspace } from '../harness.ts';
 import type { PreviewScene } from '../types.ts';
 
@@ -31,6 +33,25 @@ export const commandOutputScenes: readonly PreviewScene[] = [
       execFileSync(process.execPath, [join(import.meta.dirname, 'find-prompt.ts')], {
         encoding: 'utf-8',
         env: { DISABLE_TELEMETRY: '1' },
+      }),
+  },
+  {
+    id: 'commands/find-failed',
+    group: 'commands',
+    title: 'skills find (Search unavailable)',
+    description: 'A failed search request must not look like an empty result.',
+    columns: 100,
+    render: () =>
+      withIsolatedWorkspace(async () => {
+        const originalFetch = globalThis.fetch;
+        const exitCode = process.exitCode;
+        globalThis.fetch = async () => new Response(null, { status: 503 });
+        try {
+          return await captureConsole(() => runFind(['testing']));
+        } finally {
+          globalThis.fetch = originalFetch;
+          process.exitCode = exitCode;
+        }
       }),
   },
   {
@@ -69,6 +90,39 @@ export const commandOutputScenes: readonly PreviewScene[] = [
           if (originalTelemetry === undefined) delete process.env.DISABLE_TELEMETRY;
           else process.env.DISABLE_TELEMETRY = originalTelemetry;
         }
+      }),
+  },
+  {
+    id: 'commands/update-discover-json',
+    group: 'commands',
+    title: 'skills update --discover --json',
+    description: 'JSON result of discovering a new skill from a tracked local Git source.',
+    columns: 100,
+    render: () =>
+      withIsolatedWorkspace(async ({ rootDir, projectDir, homeDir }) => {
+        const repo = join(rootDir, 'catalog');
+        const url = pathToFileURL(repo).href;
+        mkdirSync(repo);
+        const git = (...args: string[]) =>
+          execFileSync(
+            'git',
+            ['-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'commit.gpgsign=false', ...args],
+            { cwd: repo, stdio: 'ignore' }
+          );
+        git('init', '-q');
+        createSkill(join(repo, 'skills', 'alpha'), 'alpha', 'Existing skill');
+        git('add', '.');
+        git('commit', '-qm', 'alpha');
+        const env = { HOME: homeDir };
+        const added = runCli(['add', url, '-a', 'codex', '-y'], projectDir, env);
+        if (added.exitCode !== 0) throw new Error(added.stderr);
+
+        createSkill(join(repo, 'skills', 'beta'), 'beta', 'New skill');
+        git('add', '.');
+        git('commit', '-qm', 'beta');
+        const updated = runCli(['update', '-p', '-y', '--discover', '--json'], projectDir, env);
+        if (updated.exitCode !== 0) throw new Error(updated.stderr);
+        return normalizeOutput(updated.stdout, [[url, 'file:///demo/catalog']]);
       }),
   },
   {
@@ -211,6 +265,52 @@ export const commandOutputScenes: readonly PreviewScene[] = [
 
         const raw = await captureConsole(async () => {
           await runList([], undefined);
+        });
+        return normalizeOutput(raw, [
+          [projectDir, '~/project'],
+          [homeDir, '~'],
+        ]);
+      }),
+  },
+  {
+    id: 'commands/list-json',
+    group: 'commands',
+    title: 'skills list --json -a claude-code',
+    description: 'JSON output for a project skill installed in Claude Code.',
+    columns: 100,
+    render: () =>
+      withIsolatedWorkspace(async ({ homeDir, projectDir }) => {
+        createSkill(join(projectDir, '.claude', 'skills', 'demo'), 'demo', 'Demo skill');
+        const raw = await captureConsole(async () => {
+          await runList(['--json', '-a', 'claude-code']);
+        });
+        const rows: { path: string }[] = JSON.parse(raw);
+        for (const row of rows) {
+          row.path = normalizeOutput(row.path, [
+            [projectDir, '~/project'],
+            [homeDir, '~'],
+          ]);
+        }
+        return JSON.stringify(rows, null, 2) + '\n';
+      }),
+  },
+  {
+    id: 'commands/list-shared-agent-dir',
+    group: 'commands',
+    title: 'skills list (Shared Agent Directory)',
+    description: 'List a project skill read by both detected Trae variants.',
+    columns: 100,
+    render: () =>
+      withIsolatedWorkspace(async ({ homeDir, projectDir }) => {
+        mkdirSync(join(homeDir, '.trae'), { recursive: true });
+        mkdirSync(join(homeDir, '.trae-cn'), { recursive: true });
+        createSkill(
+          join(projectDir, '.trae', 'skills', 'shared-skill'),
+          'shared-skill',
+          'Shared skill'
+        );
+        const raw = await captureConsole(async () => {
+          await runList(['-a', 'trae', 'trae-cn'], undefined);
         });
         return normalizeOutput(raw, [
           [projectDir, '~/project'],
