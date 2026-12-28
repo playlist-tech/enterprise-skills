@@ -3,7 +3,7 @@ import { sanitizeMetadata } from './sanitize.ts';
 import { track } from './telemetry.ts';
 import { getRepoVisibility } from './source-parser.ts';
 import { isRunningInAgent } from './detect-agent.ts';
-import { envConfig, installCmd, findCmd } from './env-config.ts';
+import { envConfig, installCmd, findCmd, requireCatalog } from './env-config.ts';
 import { interactiveSearch } from './search-prompt.ts';
 
 const RESET = '\x1b[0m';
@@ -32,7 +32,7 @@ export interface SearchSkill {
 export async function searchSkillsAPI(query: string): Promise<SearchSkill[]> {
   try {
     const url = `${envConfig.apiBase}/api/search?q=${encodeURIComponent(query)}&limit=10`;
-    const res = await fetch(url, { redirect: 'error' });
+    const res = await fetch(url, { redirect: requireCatalog ? 'error' : 'follow' });
 
     if (!res.ok) return [];
 
@@ -171,7 +171,7 @@ ${DIM}  2) ${cmd} <owner/repo@skill>${RESET}`;
   console.log();
 
   const info = getOwnerRepoFromString(pkg);
-  if (info && (await isRepoPublic(info.owner, info.repo))) {
+  if (info && (requireCatalog || (await isRepoPublic(info.owner, info.repo)))) {
     console.log(
       `${DIM}View the skill at${RESET} ${TEXT}${envConfig.apiBase}/${selected.slug}${RESET}`
     );

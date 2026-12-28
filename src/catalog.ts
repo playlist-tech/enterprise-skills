@@ -12,6 +12,7 @@ export interface CatalogSkill {
   name: string;
   path: string;
   treeSha: string;
+  sha256: string;
 }
 
 interface TreeEntry {
@@ -63,7 +64,8 @@ export async function catalogSkills(source: string): Promise<CatalogSkill[]> {
       !pin.name ||
       !sanitizeName(pin.name) ||
       !pin.path.endsWith('/SKILL.md') ||
-      !objectId.test(pin.treeSha)
+      !objectId.test(pin.treeSha) ||
+      !/^[a-f0-9]{64}$/.test(pin.sha256)
     ) {
       throw new Error('Invalid skill approval from the catalog');
     }
@@ -80,7 +82,12 @@ export function selectPins(
 ): CatalogSkill[] {
   const match = (predicate: (pin: CatalogSkill) => boolean, label: string) => {
     const matches = pins.filter(predicate);
-    if (matches.length !== 1) throw new Error('Missing or ambiguous catalog approval for ' + label);
+    if (matches.length > 1)
+      throw new Error(
+        'Multiple matches are ambiguous. Specify the approved owner/repository/path instead of ' +
+          label
+      );
+    if (!matches.length) throw new Error('Missing catalog approval for ' + label);
     return matches[0]!;
   };
   const byName = (pin: CatalogSkill, name: string) => pin.name.toLowerCase() === name.toLowerCase();
@@ -185,6 +192,8 @@ export async function stageCatalogSkills(root: string, pins: CatalogSkill[]): Pr
     if (result.truncated !== false || result.sha !== pin.treeSha)
       throw new Error('Incomplete or unexpected Git tree');
     const files = checkTree(result.tree, pin.treeSha);
+    files.sort((a, b) => Buffer.from(a.path).compare(Buffer.from(b.path)));
+    const digest = createHash('sha256');
     const directory = join(root, String(staged.length));
     for (const file of files) {
       const blob = await request('blobs/' + file.sha, 'application/vnd.github.raw+json');
@@ -196,10 +205,14 @@ export async function stageCatalogSkills(root: string, pins: CatalogSkill[]): Pr
       ) {
         throw new Error('Rejected unsafe or changed file in ' + pin.name);
       }
+      digest.update(file.mode + ' ' + file.path + '\0');
+      digest.update(createHash('sha256').update(bytes).digest());
       const path = join(directory, file.path);
       await mkdir(dirname(path), { recursive: true });
       await writeFile(path, bytes, { flag: 'wx', mode: file.mode === '100755' ? 0o755 : 0o644 });
     }
+    if (digest.digest('hex') !== pin.sha256)
+      throw new Error('Skill contents do not match the approved SHA-256 digest');
     const skill = await parseSkillMd(join(directory, 'SKILL.md'), { includeInternal: true });
     if (!skill || skill.name !== pin.name)
       throw new Error('Manifest name does not match catalog approval');
@@ -216,6 +229,7 @@ export interface LockedSkill {
   bundleName?: string;
   skillFolderHash?: string;
   approvedTreeSha?: string;
+  approvedSha256?: string;
 }
 
 export function lockedDirectory(entry: LockedSkill): string {

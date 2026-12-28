@@ -1002,10 +1002,9 @@ export async function runAdd(args: string[], options: AddOptions = {}): Promise<
   }
 
   let tempDir: string | null = null;
+  const spinner = p.spinner();
 
   try {
-    const spinner = p.spinner();
-
     spinner.start('Parsing source...');
     const parsed = parseSource(source);
     spinner.stop(
@@ -1166,7 +1165,7 @@ export async function runAdd(args: string[], options: AddOptions = {}): Promise<
       process.exit(1);
     }
 
-    if (!blobResult) {
+    if (!requireCatalog && !blobResult) {
       spinner.stop(`Found ${pc.green(skills.length)} skill${skills.length > 1 ? 's' : ''}`);
     }
 
@@ -1753,6 +1752,7 @@ export async function runAdd(args: string[], options: AddOptions = {}): Promise<
               ref: parsed.ref,
               skillPath: skillPathValue,
               skillFolderHash,
+              ...(pin && { approvedSha256: pin.sha256 }),
               pluginName: skill.pluginName,
               bundleName: options.bundleName,
               skillRef: lockSkillRef,
@@ -1786,7 +1786,10 @@ export async function runAdd(args: string[], options: AddOptions = {}): Promise<
                 sourceType: parsed.type,
                 ...(skillPathValue && { skillPath: skillPathValue }),
                 computedHash,
-                ...(requireCatalog && { approvedTreeSha: catalogPins.get(skill.name)?.treeSha }),
+                ...(requireCatalog && {
+                  approvedTreeSha: catalogPins.get(skill.name)?.treeSha,
+                  approvedSha256: catalogPins.get(skill.name)?.sha256,
+                }),
                 skillRef: localSkillRef,
                 ...(skill.pluginName && { pluginName: skill.pluginName }),
                 ...(options.bundleName && { bundleName: options.bundleName }),
@@ -1916,6 +1919,10 @@ export async function runAdd(args: string[], options: AddOptions = {}): Promise<
 
     await promptForFindSkills(options, targetAgents);
   } catch (error) {
+    if (requireCatalog) {
+      spinner.stop('Installation failed');
+      throw error;
+    }
     if (error instanceof GitCloneError) {
       p.log.error(pc.red('Failed to clone repository'));
       // Print each line of the error message separately for better formatting

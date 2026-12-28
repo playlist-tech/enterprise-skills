@@ -545,4 +545,10 @@ async function runHooksRepair(): Promise<void> {
 // No explicit process.exit(0) — let Node drain naturally after flush.
 // Calling process.exit() while undici connection-pool handles are still
 // live triggers a libuv assertion on Windows (UV_HANDLE_CLOSING, async.c:76).
-main().finally(() => flushTelemetry());
+main()
+  .catch((error: unknown) => {
+    if (!requireCatalog) throw error;
+    console.error(error instanceof Error ? error.message : 'Catalog command failed');
+    process.exitCode = 1;
+  })
+  .finally(() => flushTelemetry());

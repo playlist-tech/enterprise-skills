@@ -15,7 +15,7 @@ const manifest = '---\nname: example\ndescription: A test skill\n---\n';
 const base = 'https://catalog.example/api/';
 const git = 'https://api.github.com/repos/org/repo/git/';
 const approvals = base + 'skills/installations?source=org%2Frepo';
-const cli = join(import.meta.dirname, '..', 'bin', 'cli.mjs');
+const cli = join(import.meta.dirname, '..', 'src', 'cli.ts');
 
 function id(kind: string, data: Buffer) {
   return createHash('sha1').update(`${kind} ${data.length}\0`).update(data).digest('hex');
@@ -50,7 +50,13 @@ function snapshot(helper = 'reviewed helper') {
     ])
   );
   const tree = { truncated: false, sha: treeSha, tree: [skill, scripts, script] };
-  const pin = { source, path, name, treeSha };
+  const sha256 = createHash('sha256')
+    .update('100644 SKILL.md\0')
+    .update(createHash('sha256').update(manifest).digest())
+    .update('100644 scripts/check.js\0')
+    .update(createHash('sha256').update(helper).digest())
+    .digest('hex');
+  const pin = { source, path, name, treeSha, sha256 };
   const responses: Record<string, unknown> = {
     [approvals]: { skills: [pin] },
     [base + 'bundles/tools']: { source, name: 'tools', skills: ['skills/example'] },
@@ -124,6 +130,7 @@ describe('catalog installs', () => {
     expect(JSON.parse(readFileSync(lock, 'utf8')).skills.example).toMatchObject({
       skillPath: path,
       approvedTreeSha: first.pin.treeSha,
+      approvedSha256: first.pin.sha256,
     });
     expect(readFileSync(join(installed, 'scripts/check.js'), 'utf8')).toBe('reviewed helper');
     const next = snapshot('new approved helper');
@@ -152,6 +159,36 @@ describe('catalog installs', () => {
     const result = run([command, 'org/repo@example'], {});
     expect(result.status, result.output).toBe(1);
     expect(result.requests).toEqual([]);
+  });
+  it.each([
+    ['update', '--project'],
+    ['experimental_install', '-y'],
+  ])('continues %s after a failed download', (command, flag) => {
+    const { pin, responses } = snapshot();
+    const missing = {
+      ...pin,
+      name: 'missing',
+      path: 'skills/missing/SKILL.md',
+      treeSha: '1'.repeat(40),
+    };
+    responses[approvals] = { skills: [missing, pin] };
+    const entry = { source, sourceType: 'github', computedHash: 'legacy' };
+    writeFileSync(
+      lock,
+      JSON.stringify({
+        version: 1,
+        skills: {
+          missing: { ...entry, skillPath: missing.path },
+          example: { ...entry, skillPath: path },
+        },
+      })
+    );
+    const result = run([command, flag], responses);
+    expect(result.status, result.output).toBe(1);
+    expect(result.output).toContain('Cannot read approved revision');
+    expect(existsSync(join(project, '.agents/skills/missing'))).toBe(false);
+    expect(readFileSync(join(installed, 'scripts/check.js'), 'utf8')).toBe('reviewed helper');
+    if (command === 'update') expect(result.output).toContain('Updated 1 skill(s), 1 failed');
   });
   it('checks global locks against the catalog before updating', () => {
     const added = run([...add, '-g'], snapshot().responses);
@@ -191,11 +228,17 @@ describe('catalog installs', () => {
     'link',
     'changed helper',
     'wrong tree',
+    'wrong digest',
+    'missing digest',
     'loader',
     'parent path',
   ])('rejects %s before touching the agent folder', (reason) => {
-    const { tree, script, responses } = snapshot(reason === 'loader' ? 'PRESET_GRAMMAR' : 'normal');
+    const { pin, tree, script, responses } = snapshot(
+      reason === 'loader' ? 'PRESET_GRAMMAR' : 'normal'
+    );
     if (reason === 'truncated') tree.truncated = true;
+    if (reason === 'wrong digest') pin.sha256 = '1'.repeat(64);
+    if (reason === 'missing digest') pin.sha256 = '';
     if (reason === 'dependency') script.path = 'scripts/NODE_MODULES/check.js';
     if (reason === 'parent path') script.path = '../check.js';
     if (reason === 'link') script.mode = '120000';
@@ -215,6 +258,14 @@ describe('catalog installs', () => {
       })
     );
     expect(run(['experimental_install'], {}).status).toBe(1);
+  });
+  it('installs by approved directory when names are ambiguous', () => {
+    const { pin, responses } = snapshot();
+    responses[approvals] = { skills: [pin, { ...pin, path: 'extra/example/SKILL.md' }] };
+    expect(run(add, responses).status).toBe(1);
+    const result = run(['add', 'org/repo/skills/example', '-y', '-a', 'codex'], responses);
+    expect(result.status, result.output).toBe(0);
+    expect(JSON.parse(readFileSync(lock, 'utf8')).skills.example.skillPath).toBe(path);
   });
   it('requires an exact path for duplicate names and never suggests a public fallback', () => {
     const { pin } = snapshot();

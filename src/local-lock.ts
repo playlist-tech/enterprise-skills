@@ -34,6 +34,7 @@ export interface LocalSkillLockEntry {
    */
   computedHash: string;
   approvedTreeSha?: string;
+  approvedSha256?: string;
   /** Stable hook identity key (e.g. "owner/repo/skillName") — stored so project-scoped removes can unref prompt hooks */
   skillRef?: string;
   /** Name of the plugin this skill belongs to (if any) */

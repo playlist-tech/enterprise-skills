@@ -17,13 +17,16 @@ Return the currently eligible skills from exactly one repository. Return `{"skil
       "source": "org/repo",
       "name": "example",
       "path": "skills/example/SKILL.md",
-      "treeSha": "0123456789abcdef0123456789abcdef01234567"
+      "treeSha": "0123456789abcdef0123456789abcdef01234567",
+      "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
     }
   ]
 }
 ```
 
-The tree ID identifies the skill directory. The client reads the GitHub Git Data API by object ID and verifies the complete tree and each blob before installation. It rejects redirects, ambiguous matches, custom refs, links, submodules, bundled `node_modules`, suspect loader signatures and trees over 500 files or 25 MiB. An unavailable catalog blocks the operation. Existing files remain installed after revocation.
+The tree ID identifies the skill directory. The independent SHA-256 digest binds all regular files. Sort them by the UTF-8 bytes of their relative paths, preserving case and using forward slashes. For each file, append its six-digit Git mode, a space, the relative path, a NUL byte and the 32 raw bytes of the file's SHA-256. Hash that concatenation with SHA-256 and encode it as lowercase hex.
+
+For ambiguous names, specify an approved directory using `owner/repository/path/to/skill`. The client reads the GitHub Git Data API by object ID and verifies the complete tree and each blob before installation. It rejects redirects, ambiguous matches, custom refs, links, submodules, bundled `node_modules`, suspect loader signatures and trees over 500 files or 25 MiB. An unavailable catalog blocks the operation. Existing files remain installed after revocation.
 
 Managed bundles also require `GET /api/bundles/{name}` returning `source`, `name` and a `skills` array of repository-relative directories. Every directory must have its own approval. Direct use and dependency sync are disabled in this mode. Native plugins have a separate contract.
 

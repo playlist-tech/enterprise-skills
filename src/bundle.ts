@@ -417,7 +417,10 @@ interface BundleSearchHit {
 async function searchBundlesAPI(query: string): Promise<BundleSearchHit[]> {
   const url = `${envConfig.apiBase}/api/bundles/search${query ? `?q=${encodeURIComponent(query)}` : ''}`;
   try {
-    const res = await fetch(url, { signal: AbortSignal.timeout(FETCH_TIMEOUT) });
+    const res = await fetch(url, {
+      signal: AbortSignal.timeout(FETCH_TIMEOUT),
+      redirect: requireCatalog ? 'error' : 'follow',
+    });
     if (!res.ok) return [];
     const data = (await res.json()) as { bundles?: BundleSearchHit[] };
     return data.bundles ?? [];
@@ -469,7 +472,10 @@ async function runBundleSearch(args: string[]): Promise<void> {
 
   let res: Response;
   try {
-    res = await fetch(url, { signal: AbortSignal.timeout(FETCH_TIMEOUT) });
+    res = await fetch(url, {
+      signal: AbortSignal.timeout(FETCH_TIMEOUT),
+      redirect: requireCatalog ? 'error' : 'follow',
+    });
   } catch {
     console.error(pc.red('Could not reach the bundles API.'));
     return;

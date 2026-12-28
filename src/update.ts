@@ -643,7 +643,7 @@ async function updateApprovedSkills(options: UpdateCheckOptions, scope: UpdateSc
         if (!sources.has(entry.source)) sources.set(entry.source, catalogSkills(entry.source));
         const [pin] = selectPins(await sources.get(entry.source)!, [name], [directory]);
         const current = global ? entry.skillFolderHash : entry.approvedTreeSha;
-        if (current === pin!.treeSha) continue;
+        if (current === pin!.treeSha && entry.approvedSha256 === pin!.sha256) continue;
         await runAdd([entry.source], {
           skill: [name],
           skillPaths: [directory],
