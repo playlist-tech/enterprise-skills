@@ -3,6 +3,7 @@ import pc from 'picocolors';
 import { existsSync } from 'fs';
 import { homedir, tmpdir } from 'os';
 import { mkdtemp } from 'fs/promises';
+import { sanitizeMetadata } from './sanitize.ts';
 import { envConfig, requireCatalog, installCmd } from './env-config.ts';
 import { catalogSkills, selectPins, stageCatalogSkills, type CatalogSkill } from './catalog.ts';
 import { sep, join, dirname } from 'path';
@@ -1035,6 +1036,8 @@ export async function runAdd(args: string[], options: AddOptions = {}): Promise<
     // Block openclaw sources unless explicitly opted in
     const sourceOwner = ownerRepoRaw?.split('/')[0]?.toLowerCase();
     if (sourceOwner === 'openclaw' && !options.dangerouslyAcceptOpenclawRisks) {
+      if (requireCatalog)
+        throw new Error('This source requires explicit acceptance of OpenClaw risks');
       console.log();
       p.log.warn(pc.yellow(pc.bold('⚠ OpenClaw skills are unverified community submissions.')));
       p.log.message(
@@ -1075,13 +1078,39 @@ export async function runAdd(args: string[], options: AddOptions = {}): Promise<
 
     const catalogPins = new Map<string, CatalogSkill>();
     if (requireCatalog) {
+      const available = await catalogSkills(ownerRepoRaw!);
+      const wholeRepo = !options.skillPaths?.length && !parsed.subpath && !options.skill?.length;
+      if (options.list) {
+        const listing = wholeRepo
+          ? available
+          : selectPins(available, options.skill, options.skillPaths, parsed.subpath);
+        for (const pin of listing) {
+          p.log.message(
+            `${sanitizeMetadata(pin.name)}  ${pin.source}/${sanitizeMetadata(pin.path.slice(0, -'/SKILL.md'.length))}`
+          );
+        }
+        return;
+      }
+      if (wholeRepo && available.length > 1) {
+        if (options.yes || !process.stdin.isTTY) {
+          throw new Error(
+            'Choose an approved skill or directory, or use --all to install the whole repository'
+          );
+        }
+        const selected = await multiselect({
+          message: 'Choose approved skills to download',
+          options: available.map((pin) => ({
+            value: pin.path.slice(0, -'/SKILL.md'.length),
+            label: sanitizeMetadata(pin.name),
+            hint: sanitizeMetadata(pin.path),
+          })),
+          required: true,
+        });
+        if (p.isCancel(selected)) return;
+        options.skillPaths = selected;
+      }
       spinner.start('Verifying approved skill revisions...');
-      const pins = selectPins(
-        await catalogSkills(ownerRepoRaw!),
-        options.skill,
-        options.skillPaths,
-        parsed.subpath
-      );
+      const pins = selectPins(available, options.skill, options.skillPaths, parsed.subpath);
       tempDir = await mkdtemp(join(tmpdir(), 'skills-'));
       skills = await stageCatalogSkills(tempDir, pins);
       for (const pin of pins) catalogPins.set(pin.name, pin);
@@ -1711,7 +1740,7 @@ export async function runAdd(args: string[], options: AddOptions = {}): Promise<
       }
     }
 
-    // Add to skill lock file for update tracking (only for global installs)
+    const untracked: string[] = [];
     if (successful.length > 0 && installGlobally && normalizedSource) {
       const successfulSkillNames = new Set(successful.map((r) => r.skill));
 
@@ -1758,7 +1787,7 @@ export async function runAdd(args: string[], options: AddOptions = {}): Promise<
               skillRef: lockSkillRef,
             });
           } catch {
-            // Don't fail installation if lock file update fails
+            if (requireCatalog) untracked.push(skill.name);
           }
         }
       }
@@ -1797,10 +1826,16 @@ export async function runAdd(args: string[], options: AddOptions = {}): Promise<
               cwd
             );
           } catch {
-            // Don't fail installation if lock file update fails
+            if (requireCatalog) untracked.push(skill.name);
           }
         }
       }
+    }
+
+    if (untracked.length) {
+      throw new Error(
+        `Installed files but could not save approval records for ${untracked.join(', ')}. Check lockfile permissions and reinstall.`
+      );
     }
 
     if (successful.length > 0) {

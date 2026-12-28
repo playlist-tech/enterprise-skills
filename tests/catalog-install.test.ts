@@ -259,6 +259,30 @@ describe('catalog installs', () => {
     );
     expect(run(['experimental_install'], {}).status).toBe(1);
   });
+  it('lists and narrows a repository using the catalog before downloading files', () => {
+    const { pin } = snapshot();
+    const responses = {
+      [approvals]: { skills: [pin, { ...pin, name: 'extra', path: 'skills/extra/SKILL.md' }] },
+    };
+    const listing = run(['add', source, '--list'], responses);
+    expect(listing.status, listing.output).toBe(0);
+    expect(listing.output).toContain('org/repo/skills/extra');
+    expect(listing.requests).toEqual([approvals]);
+    const unattended = run(['add', source, '-y'], responses);
+    expect(unattended.status, unattended.output).toBe(1);
+    expect(unattended.requests.every((url) => url === approvals)).toBe(true);
+    expect(existsSync(installed)).toBe(false);
+  });
+  it.each(['project', 'global'])(
+    'reports when the %s approval record cannot be written',
+    (scope) => {
+      const global = scope === 'global';
+      mkdirSync(global ? join(root, 'skills', '.skill-lock.json') : lock, { recursive: true });
+      const result = run(global ? [...add, '-g'] : add, snapshot().responses);
+      expect(result.status, result.output).toBe(1);
+      expect(result.output).toContain('could not save approval records');
+    }
+  );
   it('installs by approved directory when names are ambiguous', () => {
     const { pin, responses } = snapshot();
     responses[approvals] = { skills: [pin, { ...pin, path: 'extra/example/SKILL.md' }] };
