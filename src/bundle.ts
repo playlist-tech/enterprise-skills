@@ -32,7 +32,8 @@ import { getAllLockedSkills } from './skill-lock.ts';
 import { readLocalLock } from './local-lock.ts';
 import { removeCommand, parseRemoveOptions } from './remove.ts';
 import { cloneRepo, cleanupTempDir } from './git.ts';
-import { envConfig } from './env-config.ts';
+import { envConfig, requireCatalog } from './env-config.ts';
+import { catalogRequest } from './catalog.ts';
 import { isRunningInAgent } from './detect-agent.ts';
 import { interactiveSearch } from './search-prompt.ts';
 
@@ -138,6 +139,24 @@ export async function loadBundleManifest(
   ref?: string
 ): Promise<BundleManifest> {
   const displayRef = `${ownerRepo}@${bundleName}`;
+  if (requireCatalog) {
+    if (
+      ref ||
+      !/^[a-z0-9-]+\/[a-z0-9_.-]+$/i.test(ownerRepo) ||
+      !/^[a-z0-9][a-z0-9_.-]*$/i.test(bundleName) ||
+      cloneUrl !== 'https://github.com/' + ownerRepo + '.git'
+    ) {
+      throw new Error('Expected a catalog bundle and no custom revision');
+    }
+    const record = (await catalogRequest('bundles/' + encodeURIComponent(bundleName))) as {
+      source: string;
+    };
+    const manifest = normalizeBundleManifest(record, displayRef);
+    if (record.source.toLowerCase() !== ownerRepo.toLowerCase() || manifest.name !== bundleName) {
+      throw new Error('Bundle source does not match the catalog');
+    }
+    return manifest;
+  }
 
   const viaApi = await fetchBundleYamlViaApi(ownerRepo, bundleName, ref);
   if (viaApi !== null) {

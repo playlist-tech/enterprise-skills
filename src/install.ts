@@ -2,6 +2,8 @@ import * as p from '@clack/prompts';
 import pc from 'picocolors';
 import { readLocalLock } from './local-lock.ts';
 import { runAdd } from './add.ts';
+import { requireCatalog } from './env-config.ts';
+import { lockedDirectory } from './catalog.ts';
 import { runSync, parseSyncOptions } from './sync.ts';
 import { getUniversalAgents } from './agents.ts';
 
@@ -29,6 +31,24 @@ export async function runInstallFromLock(args: string[]): Promise<void> {
 
   // Only install to .agents/skills/ (universal agents)
   const universalAgentNames = getUniversalAgents();
+
+  if (requireCatalog) {
+    const approvedPaths = skillEntries.map(([name, entry]) => ({
+      name,
+      entry,
+      directory: lockedDirectory(entry),
+    }));
+    for (const { name, entry, directory } of approvedPaths) {
+      await runAdd([entry.source], {
+        skill: [name],
+        skillPaths: [directory],
+        bundleName: entry.bundleName,
+        agent: universalAgentNames,
+        yes: true,
+      });
+    }
+    return;
+  }
 
   // Separate node_modules skills from remote skills
   const nodeModuleSkills: string[] = [];

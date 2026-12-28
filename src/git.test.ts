@@ -26,6 +26,7 @@ import {
 
 function createGitClientMock(clone: ReturnType<typeof vi.fn>) {
   return {
+    env: vi.fn().mockReturnThis(),
     clone,
   };
 }

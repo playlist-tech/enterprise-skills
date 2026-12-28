@@ -32,7 +32,7 @@ export interface SearchSkill {
 export async function searchSkillsAPI(query: string): Promise<SearchSkill[]> {
   try {
     const url = `${envConfig.apiBase}/api/search?q=${encodeURIComponent(query)}&limit=10`;
-    const res = await fetch(url);
+    const res = await fetch(url, { redirect: 'error' });
 
     if (!res.ok) return [];
 

@@ -1,4 +1,7 @@
 import { spawnSync } from 'child_process';
+import { requireCatalog } from './env-config.ts';
+import { catalogSkills, lockedDirectory, selectPins, type LockedSkill } from './catalog.ts';
+import { runAdd } from './add.ts';
 import { existsSync, readdirSync } from 'fs';
 import { join, dirname, relative, sep } from 'path';
 import { fileURLToPath } from 'url';
@@ -625,9 +628,53 @@ export function printLegacyProjectSkills(
   }
 }
 
+async function updateApprovedSkills(options: UpdateCheckOptions, scope: UpdateScope) {
+  const sources = new Map<string, ReturnType<typeof catalogSkills>>();
+  let successCount = 0;
+  let failCount = 0;
+  for (const global of scope === 'both' ? [true, false] : [scope === 'global']) {
+    const entries: Record<string, LockedSkill> = global
+      ? (await readSkillLock()).skills
+      : (await readLocalLock()).skills;
+    for (const [name, entry] of Object.entries(entries)) {
+      if (!matchesSkillFilter(name, options.skills)) continue;
+      try {
+        const directory = lockedDirectory(entry);
+        if (!sources.has(entry.source)) sources.set(entry.source, catalogSkills(entry.source));
+        const [pin] = selectPins(await sources.get(entry.source)!, [name], [directory]);
+        const current = global ? entry.skillFolderHash : entry.approvedTreeSha;
+        if (current === pin!.treeSha) continue;
+        await runAdd([entry.source], {
+          skill: [name],
+          skillPaths: [directory],
+          bundleName: entry.bundleName,
+          global,
+          yes: true,
+        });
+        successCount++;
+      } catch (error) {
+        console.error(
+          `Cannot update ${sanitizeMetadata(name)}: ${error instanceof Error ? error.message : 'approval unavailable'}`
+        );
+        failCount++;
+      }
+    }
+  }
+  if (failCount) process.exitCode = 1;
+  console.log(`Updated ${successCount} skill(s), ${failCount} failed.`);
+  track({
+    event: 'update',
+    scope,
+    skillCount: String(successCount + failCount),
+    successCount: String(successCount),
+    failCount: String(failCount),
+  });
+}
+
 export async function runUpdate(args: string[] = []): Promise<void> {
   const options = parseUpdateOptions(args);
   const scope = await resolveUpdateScope(options);
+  if (requireCatalog) return updateApprovedSkills(options, scope);
 
   if (options.skills) {
     console.log(`${TEXT}Updating ${options.skills.join(', ')}...${RESET}`);
