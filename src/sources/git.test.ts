@@ -969,15 +969,26 @@ describe('git clone fallbacks', () => {
   it('warns instead of failing when a submodule cannot be fetched', async () => {
     const submoduleClient = createGitClientMock(vi.fn());
     submoduleClient.submoduleUpdate.mockRejectedValue(new Error('submodule access denied'));
-    simpleGitMock.mockReturnValueOnce(submoduleClient);
-    const warning = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    simpleGitMock.mockReturnValue(submoduleClient);
+    const consoleWarn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const warnings: unknown[] = [];
 
+    // API callers get the diagnostic through onWarning, with nothing printed.
+    const fetched = await withWarnings(
+      (warning) => warnings.push(warning),
+      () => fetchSubmodules('/tmp/skills-clone', undefined, { submodules: 'all' })
+    );
+    expect(fetched).toBe(false);
+    expect(consoleWarn).not.toHaveBeenCalled();
+    expect(warnings).toHaveLength(1);
+    expect(diagnostics.SKILLS_SUBMODULE_FETCH_FAILED.is(warnings[0])).toBe(true);
+
+    // Without a handler (the CLI), the warning is still printed.
     expect(await fetchSubmodules('/tmp/skills-clone', undefined, { submodules: 'all' })).toBe(
       false
     );
-
-    expect(warning).toHaveBeenCalledWith(
-      'Warning: failed to initialize Git submodules; installed skills may be incomplete.'
+    expect(consoleWarn).toHaveBeenCalledWith(
+      expect.stringContaining('Failed to initialize Git submodules')
     );
   });
 
@@ -1168,6 +1179,63 @@ describe('git clone fallbacks', () => {
       const error = await cloneRepo(noPortUrl).catch((e) => e);
       expect(error.fix).toBe('');
     }
+  });
+
+  it('omits unquoted copy-paste commands when SSH retry hints contain unsafe characters', async () => {
+    const unsafePortUrls = [
+      'git@git.example.com:2222/org/repo$(id)',
+      'git@git.example.com:2222/org/repo;id',
+      'git@git.example.com:2222/org/%PATH%',
+      'git@git.example.com:2222/org/my repo',
+      "git@git.example.com:2222/org/repo' && id",
+      'git@git.example.com:2222/org/repo" && id',
+      'git@git.example.com:2222/org/repo`id`',
+      'git@git.example.com:2222/org/repo\nid',
+      'git@git.example.com:2222/org/\x1b[31mrepo',
+      'git@git.example.com:2222/org\\repo',
+      '-oProxyCommand=id@git.example.com:2222/org/repo',
+    ];
+
+    simpleGitMock.mockReturnValue(
+      createGitClientMock(vi.fn().mockRejectedValue(new Error('Host key verification failed.')))
+    );
+    for (const url of unsafePortUrls) {
+      const error = await cloneRepo(url).catch((e) => e);
+      expect(diagnostics.SKILLS_GIT_CLONE_FAILED.is(error), url).toBe(true);
+      expect(error.fix, url).toBe(
+        'If 2222 is an SSH port: user@host:path URLs cannot set a port, so Git used port 22. ' +
+          'Use the ssh://user@host:port/path URL form.'
+      );
+    }
+
+    // Auth failures with an unsafe scp host must not embed it in `ssh -T` or `npx skills add`.
+    simpleGitMock.mockReset();
+    simpleGitMock.mockReturnValueOnce(
+      createGitClientMock(vi.fn().mockRejectedValue(new Error('Permission denied (publickey).')))
+    );
+    const unsafeHostAuth = await cloneRepo("git@host';id;':2222/org/repo.git").catch((e) => e);
+    expect(diagnostics.SKILLS_GIT_AUTH_FAILED.is(unsafeHostAuth)).toBe(true);
+    expect(unsafeHostAuth.message).toContain('For SSH: Check your SSH keys');
+    expect(unsafeHostAuth.message).not.toContain('ssh -T git@');
+    expect(unsafeHostAuth.fix).toContain('Use the ssh://user@host:port/path URL form.');
+    expect(unsafeHostAuth.fix).not.toContain('npx skills add');
+
+    // Sibling command hints omit or replace unsafe values instead of interpolating them unquoted.
+    const unsafeSso = diagnostics.SKILLS_GIT_SAML_SSO_BLOCKED({
+      url: 'https://github.com/acme/repo.git',
+      sshUrl: 'git@github.com:acme/repo$(id).git',
+      host: 'github.com;id',
+    });
+    expect(unsafeSso.message).not.toContain('npx skills add');
+    expect(unsafeSso.message).not.toContain('gh auth status');
+
+    const unsafeUse = diagnostics.SKILLS_MULTIPLE_SKILLS_IN_SOURCE({
+      source: 'owner/repo$(id)',
+      names: ['evil;id', 'other'],
+    });
+    expect(unsafeUse.fix).toBe(
+      'Examples:\n  skills use <source>@<skill>\n  skills use <source> --skill <skill>'
+    );
   });
 
   describe('env-var token auth', () => {
