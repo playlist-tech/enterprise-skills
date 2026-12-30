@@ -13,7 +13,7 @@ import { removeCommand, parseRemoveOptions } from './remove.ts';
 import { runSync, parseSyncOptions } from './sync.ts';
 import { flushTelemetry } from './telemetry.ts';
 import { isRunningInAgent } from './detect-agent.ts';
-import { envConfig, installCmd, findCmd } from './env-config.ts';
+import { envConfig, installCmd, findCmd, requireCatalog } from './env-config.ts';
 import { agents, isUniversalAgent } from './agents.ts';
 import type { AgentType } from './types.ts';
 import { fetchSkillFolderHash, getGitHubToken } from './skill-lock.ts';
@@ -347,6 +347,11 @@ async function main(): Promise<void> {
 
   const command = args[0];
   const restArgs = args.slice(1);
+  if (requireCatalog && command && ['use', 'experimental_sync'].includes(command)) {
+    console.error('Use search and install for verified catalog skills.');
+    process.exitCode = 1;
+    return;
+  }
 
   switch (command) {
     case 'find':
@@ -540,4 +545,10 @@ async function runHooksRepair(): Promise<void> {
 // No explicit process.exit(0) — let Node drain naturally after flush.
 // Calling process.exit() while undici connection-pool handles are still
 // live triggers a libuv assertion on Windows (UV_HANDLE_CLOSING, async.c:76).
-main().finally(() => flushTelemetry());
+main()
+  .catch((error: unknown) => {
+    if (!requireCatalog) throw error;
+    console.error(error instanceof Error ? error.message : 'Catalog command failed');
+    process.exitCode = 1;
+  })
+  .finally(() => flushTelemetry());

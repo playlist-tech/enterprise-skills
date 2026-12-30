@@ -2,6 +2,9 @@ import * as p from '@clack/prompts';
 import pc from 'picocolors';
 import { readLocalLock } from './local-lock.ts';
 import { runAdd } from './add.ts';
+import { requireCatalog } from './env-config.ts';
+import { sanitizeMetadata } from './sanitize.ts';
+import { lockedDirectory } from './catalog.ts';
 import { runSync, parseSyncOptions } from './sync.ts';
 import { getUniversalAgents } from './agents.ts';
 
@@ -29,6 +32,27 @@ export async function runInstallFromLock(args: string[]): Promise<void> {
 
   // Only install to .agents/skills/ (universal agents)
   const universalAgentNames = getUniversalAgents();
+
+  if (requireCatalog) {
+    for (const [name, entry] of skillEntries) {
+      try {
+        await runAdd([entry.source], {
+          skill: [name],
+          skillPaths: [lockedDirectory(entry)],
+          dangerouslyAcceptOpenclawRisks: args.includes('--dangerously-accept-openclaw-risks'),
+          bundleName: entry.bundleName,
+          agent: universalAgentNames,
+          yes: true,
+        });
+      } catch (error) {
+        process.exitCode = 1;
+        p.log.error(
+          `Cannot restore ${sanitizeMetadata(name)}: ${error instanceof Error ? error.message : 'approval unavailable'}`
+        );
+      }
+    }
+    return;
+  }
 
   // Separate node_modules skills from remote skills
   const nodeModuleSkills: string[] = [];

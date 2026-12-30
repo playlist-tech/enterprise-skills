@@ -29,12 +29,17 @@ function parseLogoLines(): string[] | null {
   return lines.length > 0 ? lines : null;
 }
 
+export const requireCatalog = process.env.SKILLS_REQUIRE_CATALOG === '1';
+
 export const envConfig: EnvConfig = {
   logoLines: parseLogoLines(),
   cliName: process.env.SKILLS_CLI_NAME || 'npx skills',
   installVerb: process.env.SKILLS_INSTALL_VERB || 'add',
   findVerb: process.env.SKILLS_FIND_VERB || 'find',
-  apiBase: (process.env.SKILLS_API_URL || 'https://skills.sh').replace(/\/$/, ''),
+  apiBase: (process.env.SKILLS_API_URL || (requireCatalog ? '' : 'https://skills.sh')).replace(
+    /\/$/,
+    ''
+  ),
 };
 
 /** Full install command, e.g. "npx skills add" or "playlist-skills install" */

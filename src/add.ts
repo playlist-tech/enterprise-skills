@@ -1,7 +1,11 @@
 import * as p from '@clack/prompts';
 import pc from 'picocolors';
 import { existsSync } from 'fs';
-import { homedir } from 'os';
+import { homedir, tmpdir } from 'os';
+import { mkdtemp } from 'fs/promises';
+import { sanitizeMetadata } from './sanitize.ts';
+import { envConfig, requireCatalog, installCmd } from './env-config.ts';
+import { catalogSkills, selectPins, stageCatalogSkills, type CatalogSkill } from './catalog.ts';
 import { sep, join, dirname } from 'path';
 import {
   parseSource,
@@ -933,7 +937,6 @@ async function handleWellKnownSkills(
     pc.green('Done!') + pc.dim('  Review skills before use; they run with full agent permissions.')
   );
 
-  // Prompt for find-skills after successful install
   await promptForFindSkills(options, targetAgents);
 }
 
@@ -1000,10 +1003,9 @@ export async function runAdd(args: string[], options: AddOptions = {}): Promise<
   }
 
   let tempDir: string | null = null;
+  const spinner = p.spinner();
 
   try {
-    const spinner = p.spinner();
-
     spinner.start('Parsing source...');
     const parsed = parseSource(source);
     spinner.stop(
@@ -1014,8 +1016,16 @@ export async function runAdd(args: string[], options: AddOptions = {}): Promise<
     // cloning/discovering/installing. The result is only needed later for
     // telemetry gating — it should never block user-visible output.
     const ownerRepoRaw = getOwnerRepo(parsed);
+    if (
+      requireCatalog &&
+      (args.length !== 1 || parsed.type !== 'github' || !ownerRepoRaw || parsed.ref)
+    ) {
+      throw new Error(
+        'Use an approved owner/repository@skill from catalog search. Custom revisions and direct sources are disabled.'
+      );
+    }
     const repoPrivacyPromise: Promise<SourceVisibility> = (() => {
-      if (!ownerRepoRaw) return Promise.resolve<SourceVisibility>('unknown');
+      if (requireCatalog || !ownerRepoRaw) return Promise.resolve<SourceVisibility>('unknown');
       const ownerRepo = parseOwnerRepo(ownerRepoRaw);
       if (!ownerRepo) return Promise.resolve<SourceVisibility>('unknown');
       return getRepoVisibility(ownerRepo.owner, ownerRepo.repo).catch(
@@ -1026,6 +1036,10 @@ export async function runAdd(args: string[], options: AddOptions = {}): Promise<
     // Block openclaw sources unless explicitly opted in
     const sourceOwner = ownerRepoRaw?.split('/')[0]?.toLowerCase();
     if (sourceOwner === 'openclaw' && !options.dangerouslyAcceptOpenclawRisks) {
+      if (requireCatalog)
+        throw new Error(
+          'OpenClaw skills require explicit acceptance on each install, restore or update with --dangerously-accept-openclaw-risks'
+        );
       console.log();
       p.log.warn(pc.yellow(pc.bold('⚠ OpenClaw skills are unverified community submissions.')));
       p.log.message(
@@ -1064,7 +1078,46 @@ export async function runAdd(args: string[], options: AddOptions = {}): Promise<
     let skills: Skill[];
     let blobResult: BlobInstallResult | null = null;
 
-    if (parsed.type === 'local') {
+    const catalogPins = new Map<string, CatalogSkill>();
+    if (requireCatalog) {
+      const available = await catalogSkills(ownerRepoRaw!);
+      const wholeRepo = !options.skillPaths?.length && !parsed.subpath && !options.skill?.length;
+      if (options.list) {
+        const listing = wholeRepo
+          ? available
+          : selectPins(available, options.skill, options.skillPaths, parsed.subpath);
+        for (const pin of listing) {
+          p.log.message(
+            `${sanitizeMetadata(pin.name)}  ${pin.source}/${sanitizeMetadata(pin.path.slice(0, -'/SKILL.md'.length))}`
+          );
+        }
+        return;
+      }
+      if (wholeRepo && available.length > 1) {
+        if (options.yes || !process.stdin.isTTY) {
+          throw new Error(
+            'Choose an approved skill or directory, or use --all to install the whole repository'
+          );
+        }
+        const selected = await multiselect({
+          message: 'Choose approved skills to download',
+          options: available.map((pin) => ({
+            value: pin.path.slice(0, -'/SKILL.md'.length),
+            label: sanitizeMetadata(pin.name),
+            hint: sanitizeMetadata(pin.path),
+          })),
+          required: true,
+        });
+        if (p.isCancel(selected)) return;
+        options.skillPaths = selected;
+      }
+      spinner.start('Verifying approved skill revisions...');
+      const pins = selectPins(available, options.skill, options.skillPaths, parsed.subpath);
+      tempDir = await mkdtemp(join(tmpdir(), 'skills-'));
+      skills = await stageCatalogSkills(tempDir, pins);
+      for (const pin of pins) catalogPins.set(pin.name, pin);
+      spinner.stop('Verified skill contents');
+    } else if (parsed.type === 'local') {
       // Use local path directly, no cloning needed
       spinner.start('Validating local path...');
       if (!existsSync(parsed.localPath!)) {
@@ -1143,7 +1196,7 @@ export async function runAdd(args: string[], options: AddOptions = {}): Promise<
       process.exit(1);
     }
 
-    if (!blobResult) {
+    if (!requireCatalog && !blobResult) {
       spinner.stop(`Found ${pc.green(skills.length)} skill${skills.length > 1 ? 's' : ''}`);
     }
 
@@ -1299,7 +1352,7 @@ export async function runAdd(args: string[], options: AddOptions = {}): Promise<
 
     // Kick off security audit fetch early (non-blocking) so it runs
     // in parallel with agent selection, scope, and mode prompts.
-    const ownerRepoForAudit = getOwnerRepo(parsed);
+    const ownerRepoForAudit = requireCatalog ? null : getOwnerRepo(parsed);
     const auditPromise = ownerRepoForAudit
       ? fetchAuditData(
           ownerRepoForAudit,
@@ -1641,7 +1694,10 @@ export async function runAdd(args: string[], options: AddOptions = {}): Promise<
     // Build skillFiles map: { skillName: relative path to SKILL.md from repo root }
     const skillFiles: Record<string, string> = {};
     for (const skill of selectedSkills) {
-      if (blobResult && 'repoPath' in skill) {
+      const pin = catalogPins.get(skill.name);
+      if (pin) {
+        skillFiles[skill.name] = pin.path;
+      } else if (blobResult && 'repoPath' in skill) {
         // Blob-based: repoPath is already the repo-relative path (e.g., "skills/react/SKILL.md")
         skillFiles[skill.name] = (skill as BlobSkill).repoPath;
       } else if (tempDir && skill.path === tempDir) {
@@ -1686,14 +1742,14 @@ export async function runAdd(args: string[], options: AddOptions = {}): Promise<
       }
     }
 
-    // Add to skill lock file for update tracking (only for global installs)
+    const untracked: string[] = [];
     if (successful.length > 0 && installGlobally && normalizedSource) {
       const successfulSkillNames = new Set(successful.map((r) => r.skill));
 
       // For GitHub clone installs, fetch the repo tree once and reuse it
       // for all skills — avoids N sequential API calls that take ~400ms each.
       let cachedTree: Awaited<ReturnType<typeof fetchRepoTree>> | undefined;
-      if (parsed.type === 'github' && !blobResult) {
+      if (!requireCatalog && parsed.type === 'github' && !blobResult) {
         cachedTree = await fetchRepoTree(normalizedSource, parsed.ref, getGitHubToken);
       }
 
@@ -1704,7 +1760,10 @@ export async function runAdd(args: string[], options: AddOptions = {}): Promise<
             let skillFolderHash = '';
             const skillPathValue = skillFiles[skill.name];
 
-            if (blobResult && skillPathValue) {
+            const pin = catalogPins.get(skill.name);
+            if (pin) {
+              skillFolderHash = pin.treeSha;
+            } else if (blobResult && skillPathValue) {
               const hash = getSkillFolderHashFromTree(blobResult.tree, skillPathValue);
               if (hash) skillFolderHash = hash;
             } else if (parsed.type === 'github' && skillPathValue && cachedTree) {
@@ -1724,12 +1783,13 @@ export async function runAdd(args: string[], options: AddOptions = {}): Promise<
               ref: parsed.ref,
               skillPath: skillPathValue,
               skillFolderHash,
+              ...(pin && { approvedSha256: pin.sha256 }),
               pluginName: skill.pluginName,
               bundleName: options.bundleName,
               skillRef: lockSkillRef,
             });
           } catch {
-            // Don't fail installation if lock file update fails
+            if (requireCatalog) untracked.push(skill.name);
           }
         }
       }
@@ -1757,6 +1817,10 @@ export async function runAdd(args: string[], options: AddOptions = {}): Promise<
                 sourceType: parsed.type,
                 ...(skillPathValue && { skillPath: skillPathValue }),
                 computedHash,
+                ...(requireCatalog && {
+                  approvedTreeSha: catalogPins.get(skill.name)?.treeSha,
+                  approvedSha256: catalogPins.get(skill.name)?.sha256,
+                }),
                 skillRef: localSkillRef,
                 ...(skill.pluginName && { pluginName: skill.pluginName }),
                 ...(options.bundleName && { bundleName: options.bundleName }),
@@ -1764,10 +1828,16 @@ export async function runAdd(args: string[], options: AddOptions = {}): Promise<
               cwd
             );
           } catch {
-            // Don't fail installation if lock file update fails
+            if (requireCatalog) untracked.push(skill.name);
           }
         }
       }
+    }
+
+    if (untracked.length) {
+      throw new Error(
+        `Installed files but could not save approval records for ${untracked.join(', ')}. Check lockfile permissions and reinstall.`
+      );
     }
 
     if (successful.length > 0) {
@@ -1875,6 +1945,7 @@ export async function runAdd(args: string[], options: AddOptions = {}): Promise<
       for (const r of failed) {
         p.log.message(`  ${pc.red('✗')} ${r.skill} → ${r.agent}: ${pc.dim(r.error)}`);
       }
+      if (requireCatalog) throw new Error('One or more approved files could not be installed');
     }
 
     console.log();
@@ -1883,9 +1954,12 @@ export async function runAdd(args: string[], options: AddOptions = {}): Promise<
         pc.dim('  Review skills before use; they run with full agent permissions.')
     );
 
-    // Prompt for find-skills after successful install
     await promptForFindSkills(options, targetAgents);
   } catch (error) {
+    if (requireCatalog) {
+      spinner.stop('Installation failed');
+      throw error;
+    }
     if (error instanceof GitCloneError) {
       p.log.error(pc.red('Failed to clone repository'));
       // Print each line of the error message separately for better formatting
@@ -1897,6 +1971,7 @@ export async function runAdd(args: string[], options: AddOptions = {}): Promise<
     }
     showInstallTip();
     p.outro(pc.red('Installation failed'));
+    await cleanup(tempDir);
     process.exit(1);
   } finally {
     await cleanup(tempDir);
@@ -1914,78 +1989,40 @@ async function cleanup(tempDir: string | null) {
   }
 }
 
-/**
- * Prompt user to install the find-skills skill after their first installation.
- */
+export function discoverySkill(internal: boolean, configured = process.env.SKILLS_DISCOVERY_SKILL) {
+  if (!internal) return { source: 'vercel-labs/skills', name: 'find-skills' };
+  const match = configured?.match(/^([\w-]+\/[\w.-]+)@([\w-]+)$/);
+  return match ? { source: match[1]!, name: match[2]! } : null;
+}
+
 async function promptForFindSkills(
   options?: AddOptions,
   targetAgents?: AgentType[]
 ): Promise<void> {
-  // Skip if already dismissed or not in interactive mode
-  if (!process.stdin.isTTY) return;
-  if (options?.yes) return;
-
+  if (!process.stdin.isTTY || options?.yes) return;
+  const suggestion = discoverySkill(requireCatalog || envConfig.apiBase !== 'https://skills.sh');
+  if (!suggestion) return;
+  const { source, name } = suggestion;
+  const agents = targetAgents?.filter((agent) => agent !== 'replit');
+  if (!agents?.length) return;
   try {
-    const dismissed = await isPromptDismissed('findSkillsPrompt');
-    if (dismissed) return;
-
-    // Check if find-skills is already installed
-    const findSkillsInstalled = await isSkillInstalled('find-skills', 'claude-code', {
-      global: true,
-    });
-    if (findSkillsInstalled) {
-      // Mark as dismissed so we don't check again
+    if (await isPromptDismissed('findSkillsPrompt')) return;
+    if (await isSkillInstalled(name, 'claude-code', { global: true })) {
       await dismissPrompt('findSkillsPrompt');
       return;
     }
-
-    console.log();
-    p.log.message(pc.dim("One-time prompt - you won't be asked again if you dismiss."));
     const install = await p.confirm({
-      message: `Install the ${pc.cyan('find-skills')} skill? It helps your agent discover and suggest skills.`,
+      message: `Install the ${pc.cyan(name)} skill globally to help your agent discover skills?`,
     });
-
-    if (p.isCancel(install)) {
-      await dismissPrompt('findSkillsPrompt');
-      return;
-    }
-
+    await dismissPrompt('findSkillsPrompt');
+    if (p.isCancel(install)) return;
     if (install) {
-      // Install find-skills to the same agents the user selected, excluding replit
-      await dismissPrompt('findSkillsPrompt');
-
-      // Filter out replit from target agents
-      const findSkillsAgents = targetAgents?.filter((a) => a !== 'replit');
-
-      // Skip if no valid agents remain after filtering
-      if (!findSkillsAgents || findSkillsAgents.length === 0) {
-        return;
-      }
-
-      console.log();
-      p.log.step('Installing find-skills skill...');
-
-      try {
-        // Call runAdd directly
-        await runAdd(['vercel-labs/skills'], {
-          skill: ['find-skills'],
-          global: true,
-          yes: true,
-          agent: findSkillsAgents,
-        });
-      } catch {
-        p.log.warn('Failed to install find-skills. You can try again with:');
-        p.log.message(pc.dim('  npx skills add vercel-labs/skills@find-skills -g -y --all'));
-      }
+      await runAdd([source], { skill: [name], global: true, yes: true, agent: agents });
     } else {
-      // User declined - dismiss the prompt
-      await dismissPrompt('findSkillsPrompt');
-      p.log.message(
-        pc.dim('You can install it later with: npx skills add vercel-labs/skills@find-skills')
-      );
+      p.log.message(pc.dim(`To install later, run ${installCmd()} ${source}@${name} -g`));
     }
   } catch {
-    // Don't fail the main installation if prompt fails
+    p.log.warn('Could not offer the discovery skill.');
   }
 }
 
