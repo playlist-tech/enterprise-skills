@@ -531,9 +531,9 @@ Options are forwarded to the underlying install/remove flow
 (e.g. -g/--global, -a/--agent, -y/--yes, --copy).
 
 Examples:
-  ${cli} bundle install playlist-tech/gen-ai-skills@poc-platform-tools
+  ${cli} bundle install example-org/skills@platform-tools
   ${cli} bundle list
-  ${cli} bundle remove poc-platform-tools
+  ${cli} bundle remove platform-tools
 `);
 }
 
