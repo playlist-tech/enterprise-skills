@@ -39,6 +39,7 @@ export async function runInstallFromLock(args: string[]): Promise<void> {
         await runAdd([entry.source], {
           skill: [name],
           skillPaths: [lockedDirectory(entry)],
+          dangerouslyAcceptOpenclawRisks: args.includes('--dangerously-accept-openclaw-risks'),
           bundleName: entry.bundleName,
           agent: universalAgentNames,
           yes: true,

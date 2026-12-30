@@ -28,6 +28,8 @@ The tree ID identifies the skill directory. The independent SHA-256 digest binds
 
 Use `--list` to see approved directories before downloading files. For ambiguous names, specify `owner/repository/path/to/skill`. For unattended installs from a repository with multiple skills, select a skill or pass `--all` explicitly. The client reads the GitHub Git Data API by object ID and verifies the complete tree and each blob before installation. It rejects redirects, ambiguous matches, custom refs, links, submodules, bundled `node_modules`, suspect loader signatures and trees over 500 files or 25 MiB. An unavailable catalog blocks the operation. Existing files remain installed after revocation.
 
+OpenClaw sources require both an approved revision and `--dangerously-accept-openclaw-risks` on each install, `experimental_install` or `update` that writes files. Neither the lockfile nor `--yes` grants consent. A rejected skill fails individually so the other entries can still be processed.
+
 Managed bundles also require `GET /api/bundles/{name}` returning `source`, `name` and a `skills` array of repository-relative directories. Every directory must have its own approval. Direct use and dependency sync are disabled in this mode. Native plugins have a separate contract.
 
 ## Endpoints

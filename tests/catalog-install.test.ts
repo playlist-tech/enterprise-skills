@@ -15,6 +15,9 @@ const manifest = '---\nname: example\ndescription: A test skill\n---\n';
 const base = 'https://catalog.example/api/';
 const git = 'https://api.github.com/repos/org/repo/git/';
 const approvals = base + 'skills/installations?source=org%2Frepo';
+const riskSource = 'openclaw/repo';
+const riskApprovals = base + 'skills/installations?source=openclaw%2Frepo';
+const riskGit = 'https://api.github.com/repos/openclaw/repo/git/';
 const cli = join(import.meta.dirname, '..', 'src', 'cli.ts');
 
 function id(kind: string, data: Buffer) {
@@ -117,7 +120,9 @@ function run(args: string[], responses: Record<string, unknown>) {
   expect(result.error).toBeUndefined();
   const history = join(project, 'requests.txt');
   const requests = existsSync(history) ? readFileSync(history, 'utf8').trim().split('\n') : [];
-  expect(requests.every((url) => url.startsWith(base) || url.startsWith(git))).toBe(true);
+  expect(
+    requests.every((url) => url.startsWith(base) || url.startsWith(git) || url.startsWith(riskGit))
+  ).toBe(true);
   return { status: result.status, output: result.stdout + result.stderr, requests };
 }
 
@@ -189,6 +194,42 @@ describe('catalog installs', () => {
     expect(existsSync(join(project, '.agents/skills/missing'))).toBe(false);
     expect(readFileSync(join(installed, 'scripts/check.js'), 'utf8')).toBe('reviewed helper');
     if (command === 'update') expect(result.output).toContain('Updated 1 skill(s), 1 failed');
+  });
+  it.each([
+    ['update', '--project'],
+    ['experimental_install', '-y'],
+  ])('requires explicit OpenClaw consent and an approval on each %s', (command, scope) => {
+    const { pin, responses } = snapshot();
+    const riskPin = { ...pin, source: riskSource };
+    const args = [command, scope, '--yes'];
+    const accepted = [...args, '--dangerously-accept-openclaw-risks'];
+    const locked = {
+      source: riskSource,
+      sourceType: 'github',
+      skillPath: path,
+      computedHash: 'legacy',
+      dangerouslyAcceptOpenclawRisks: true,
+    };
+    writeFileSync(lock, JSON.stringify({ version: 1, skills: { example: locked } }));
+    const fixtures = Object.fromEntries(
+      Object.entries(responses)
+        .filter(([url]) => url.startsWith(git))
+        .map(([url, value]) => [url.replace(git, riskGit), value])
+    );
+    fixtures[riskApprovals] = { skills: [riskPin] };
+    const denied = run(args, fixtures);
+    expect(denied.status, denied.output).toBe(1);
+    expect(denied.output).toContain('--dangerously-accept-openclaw-risks');
+    expect(denied.requests.some((url) => url.startsWith(riskGit))).toBe(false);
+    const revoked = run(accepted, { [riskApprovals]: { skills: [] } });
+    expect(revoked.status, revoked.output).toBe(1);
+    expect(existsSync(installed)).toBe(false);
+    const result = run(accepted, fixtures);
+    expect(result.status, result.output).toBe(0);
+    expect(readFileSync(join(installed, 'scripts/check.js'), 'utf8')).toBe('reviewed helper');
+    const saved = JSON.parse(readFileSync(lock, 'utf8')).skills.example;
+    expect(saved.approvedSha256).toBe(pin.sha256);
+    expect(saved).not.toHaveProperty('dangerouslyAcceptOpenclawRisks');
   });
   it('checks global locks against the catalog before updating', () => {
     const added = run([...add, '-g'], snapshot().responses);

@@ -1037,7 +1037,9 @@ export async function runAdd(args: string[], options: AddOptions = {}): Promise<
     const sourceOwner = ownerRepoRaw?.split('/')[0]?.toLowerCase();
     if (sourceOwner === 'openclaw' && !options.dangerouslyAcceptOpenclawRisks) {
       if (requireCatalog)
-        throw new Error('This source requires explicit acceptance of OpenClaw risks');
+        throw new Error(
+          'OpenClaw skills require explicit acceptance on each install, restore or update with --dangerously-accept-openclaw-risks'
+        );
       console.log();
       p.log.warn(pc.yellow(pc.bold('⚠ OpenClaw skills are unverified community submissions.')));
       p.log.message(

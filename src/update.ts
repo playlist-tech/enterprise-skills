@@ -41,6 +41,7 @@ export interface UpdateCheckOptions {
   global?: boolean;
   project?: boolean;
   yes?: boolean;
+  dangerouslyAcceptOpenclawRisks?: boolean;
   /** Optional skill name(s) to filter on (positional args) */
   skills?: string[];
 }
@@ -55,6 +56,8 @@ export function parseUpdateOptions(args: string[]): UpdateCheckOptions {
       options.project = true;
     } else if (arg === '-y' || arg === '--yes') {
       options.yes = true;
+    } else if (arg === '--dangerously-accept-openclaw-risks') {
+      options.dangerouslyAcceptOpenclawRisks = true;
     } else if (!arg.startsWith('-')) {
       positional.push(arg);
     }
@@ -647,6 +650,7 @@ async function updateApprovedSkills(options: UpdateCheckOptions, scope: UpdateSc
         await runAdd([entry.source], {
           skill: [name],
           skillPaths: [directory],
+          dangerouslyAcceptOpenclawRisks: options.dangerouslyAcceptOpenclawRisks,
           bundleName: entry.bundleName,
           global,
           yes: true,
