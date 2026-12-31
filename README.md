@@ -3,7 +3,8 @@
 The CLI for the open agent skills ecosystem.
 
 > [!NOTE]
-> This is Playlist Tech's fork of [vercel-labs/skills](https://github.com/vercel-labs/skills). The `main` branch tracks upstream. Enterprise features and the published `@playlist-tech/enterprise-skills` npm package live on the [`enterprise` branch](https://github.com/jacobstringfellow/skills/tree/enterprise).
+> This is Playlist Tech's fork of [vercel-labs/skills](https://github.com/vercel-labs/skills). The `main` branch tracks upstream.
+> To restrict installs to reviewed GitHub skill directories, see [Require catalog approval](https://github.com/playlist-tech/enterprise-skills/tree/enterprise#require-catalog-approval) on the `enterprise` branch. This opt-in mode requires [`@playlist-tech/enterprise-skills`](https://www.npmjs.com/package/@playlist-tech/enterprise-skills) and a trusted HTTPS catalog.
 
 <!-- agent-list:start -->
 Supports **OpenCode**, **Claude Code**, **Codex**, **Cursor**, and [67 more](#supported-agents).
