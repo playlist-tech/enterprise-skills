@@ -1,20 +1,15 @@
 # @playlist-tech/enterprise-skills
 
-Enterprise fork of [Vercel Labs' skills CLI](https://github.com/vercel-labs/skills), adding support for private/internal skill registries and custom telemetry while we wait for those features upstream.
+This fork of [Vercel Labs' skills CLI](https://github.com/vercel-labs/skills) supports private registries, [catalog-only installs](#require-catalog-approval), and custom telemetry.
 
 > [!NOTE]
-> This is Playlist Tech's fork of [vercel-labs/skills](https://github.com/vercel-labs/skills). The `main` branch tracks upstream. Enterprise features and the published `@playlist-tech/enterprise-skills` npm package live on the [`enterprise` branch](https://github.com/playlist-tech/enterprise-skills/tree/enterprise).
+> This fork's `main` branch tracks upstream. The [`enterprise` branch](https://github.com/playlist-tech/enterprise-skills/tree/enterprise) supplies the [npm package](https://www.npmjs.com/package/@playlist-tech/enterprise-skills), versioned as `<upstream-version>-enterprise.<n>`.
 
 <!-- agent-list:start -->
 
 Supports **OpenCode**, **Claude Code**, **Codex**, **Cursor**, and [51 more](#supported-agents).
 
 <!-- agent-list:end -->
-
-> [!NOTE]
-> **This is a Playlist Tech enterprise fork.** It is API-compatible with the upstream `skills` CLI — all commands and flags work the same way. Use it instead of `npx skills` when you need to pull skills from a private/internal registry or route telemetry to your own endpoint.
->
-> Upstream repo: [vercel-labs/skills](https://github.com/vercel-labs/skills) — we track upstream releases and version as `<upstream-version>-enterprise.<n>` (e.g. `1.5.6-enterprise.0`).
 
 ## Install a Skill
 
@@ -23,6 +18,8 @@ npx @playlist-tech/enterprise-skills add your-org/your-skills-repo
 ```
 
 ### Source Formats
+
+The examples below assume catalog enforcement is off. In catalog mode, use an approved GitHub source as shown in [Require catalog approval](#require-catalog-approval).
 
 ```bash
 # GitHub shorthand (owner/repo)
@@ -101,6 +98,62 @@ When installing interactively, you can choose:
 | ------------------------- | ------------------------------------------------------------------------------------------- |
 | **Symlink** (Recommended) | Creates symlinks from each agent to a canonical copy. Single source of truth, easy updates. |
 | **Copy**                  | Creates independent copies for each agent. Use when symlinks aren't supported.              |
+
+## Require catalog approval
+
+Catalog enforcement is **off by default**. Setting `SKILLS_API_URL` alone changes where the CLI searches. Set `SKILLS_REQUIRE_CATALOG=1` as well to restrict installs, updates, and lockfile restores to GitHub skill directories your catalog has approved.
+
+### Configure the CLI
+
+Use version `1.13.1-enterprise.2` or later. Replace the example host, repository, and skill with yours. Give the CLI the base URL without `/api`. `SKILLS_CLI_NAME` keeps the hints printed by `find` on the enterprise CLI. Telemetry is configured separately, so this example disables it.
+
+```bash
+export SKILLS_REQUIRE_CATALOG=1
+export SKILLS_API_URL=https://catalog.example.com
+export SKILLS_CLI_NAME="npx @playlist-tech/enterprise-skills"
+export DISABLE_TELEMETRY=1
+
+npx @playlist-tech/enterprise-skills add example-org/skills --list
+npx @playlist-tech/enterprise-skills add example-org/skills@review-pr
+```
+
+`--list` shows the catalog's approvals without downloading files. During installation, the CLI fetches the approved Git tree and blobs from GitHub and verifies the entire directory, including scripts and helpers. For private repositories, use a GitHub CLI login or a read-only `GH_TOKEN` or `GITHUB_TOKEN` with access to the repository.
+
+If the catalog is unavailable, redirects, or returns no matching approval, installation stops. Custom revisions and local sources are disabled. The CLI rejects skill directories containing symlinks, submodules, bundled `node_modules`, or files matching known loader patterns. Each directory is limited to 500 files and 25 MiB.
+
+> [!IMPORTANT]
+> Review the entire directory before approving it. Matching hashes prove that the files match the reviewed revision. They cannot guarantee safe behavior. To enforce this policy across a team, manage the CLI and its environment together. Users who can unset the flag or run another installer can bypass it.
+
+### Catalog API contract
+
+You provide the HTTPS service. For the example above, serve `GET /api/skills/installations?source=example-org%2Fskills` with a JSON response containing only approved revisions. Return `{"skills":[]}` when none are approved. The approval request carries no authorization header. Keep the catalog accessible to the CLI without a login redirect.
+
+```json
+{
+  "skills": [
+    {
+      "source": "example-org/skills",
+      "name": "review-pr",
+      "path": "skills/review-pr/SKILL.md",
+      "treeSha": "cc70690dd387220f103460726470c710fed3b891",
+      "sha256": "5839ee442bdb0c67d9cbdf7064a766110302d48d2b538057427167f4bb59f039"
+    }
+  ]
+}
+```
+
+Replace the example hashes with values from the same reviewed snapshot.
+
+- `source` is the requested GitHub owner and repository. `name` must match the manifest's name. `path` is the repository-relative path to `SKILL.md`.
+- `treeSha` is the 40-character lowercase Git tree ID of the directory containing `SKILL.md`. In a local checkout, get it with `git rev-parse HEAD:skills/review-pr` for the example path.
+- To compute `sha256`, sort all files by the UTF-8 bytes of their paths relative to the skill directory, using `/` separators. For each file, append its Git mode (`100644` or `100755`), one space, the path, a NUL byte, and the **32 raw bytes** of the file's SHA-256 digest. Hash the concatenated bytes with SHA-256 and return 64 lowercase hex characters.
+
+See the [verifier](https://github.com/playlist-tech/enterprise-skills/blob/enterprise/src/catalog.ts) and [test fixture](https://github.com/playlist-tech/enterprise-skills/blob/enterprise/tests/catalog-install.test.ts) for a working example with a nested script.
+
+Two optional endpoints support discovery and bundles.
+
+- `find review` calls `GET /api/search?q=review&limit=10`. Return a `skills` array with `id`, `name`, `source`, and `installs` for each result. A search result alone never grants approval.
+- Bundle installs call `GET /api/bundles/<name>`. Return the matching `source`, bundle `name`, and a `skills` array of repository-relative directories. Each member also needs its own install approval.
 
 ## Other Commands
 
@@ -460,6 +513,9 @@ Ensure you have write access to the target directory.
 
 | Variable                  | Description                                                                |
 | ------------------------- | -------------------------------------------------------------------------- |
+| `SKILLS_REQUIRE_CATALOG`         | Set to `1` to [require catalog approval](#require-catalog-approval). Off by default. |
+| `SKILLS_API_URL`                 | Registry base URL without `/api`. Defaults to `https://skills.sh` outside catalog mode. Catalog mode requires an explicit HTTPS URL. |
+| `SKILLS_CLI_NAME`                | Command shown in CLI hints. Defaults to `npx skills`. |
 | `INSTALL_INTERNAL_SKILLS`        | Set to `1` or `true` to show and install skills marked as `internal: true`                                        |
 | `DISABLE_TELEMETRY`              | Set to disable anonymous usage telemetry                                                                          |
 | `DO_NOT_TRACK`                   | Alternative way to disable telemetry                                                                              |
